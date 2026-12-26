@@ -34,6 +34,10 @@ const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const MATERIAL_DIR = path.join(DATA_DIR, 'materials'); // 교사가 학생에게 보낸 자료
 const ANALYSIS_DIR = path.join(DATA_DIR, 'analysis'); // 과제 URL 분석 화면 캡처
 const MSG_DIR = path.join(DATA_DIR, 'messages'); // 메시지 첨부 파일
+const TRASH_DIR = path.join(DATA_DIR, 'trash'); // 지운 제출물 (7일 보관 후 자동 삭제)
+const BACKUP_DIR = path.join(DATA_DIR, 'backups'); // 날마다 남기는 기록(state.json) 사본
+const LOG_FILE = path.join(DATA_DIR, 'activity.jsonl'); // 활동 기록 (제출·삭제·입장·로그인)
+const TRASH_DAYS = 7;
 const MAX_FILE_MB = Number(process.env.MAX_FILE_MB) || 300;
 // 제출현황.csv 의 시각 표기 (서버가 UTC 로 돌아도 한국 시간으로)
 const TIME_ZONE = process.env.TZ_DISPLAY || 'Asia/Seoul';
@@ -103,6 +107,8 @@ function loadState() {
     s.teams ||= {};
     s.posts ||= {};
     s.tasks ||= {};
+    s.trash ||= {};
+    s.joinRequests ||= {};
     return s;
   } catch {
     return {
@@ -119,6 +125,8 @@ function loadState() {
       teams: {},
       posts: {},
       tasks: {},
+      trash: {},
+      joinRequests: {},
     };
   }
 }
@@ -150,6 +158,57 @@ function flushState() {
   clearTimeout(saveTimer);
   saveTimer = null;
   writeState();
+}
+
+// ---------------------------------------------------------------------------
+// 활동 기록: 한 줄에 하나씩 JSON 으로 덧붙임 (state.json 과 따로 두어 기록이 지워져도 남음)
+//   누가·언제·어느 과목/과제에·무엇을 했는지 (제출·삭제·입장·교사 로그인 등)
+// ---------------------------------------------------------------------------
+const LOG_MAX_BYTES = 30 * 1024 * 1024; // 넘으면 오래된 절반을 정리
+let logQueue = Promise.resolve();
+let logWrites = 0;
+function logEvent(type, fields = {}) {
+  const e = { at: Date.now(), type, ...fields };
+  logQueue = logQueue
+    .then(() => fsp.appendFile(LOG_FILE, JSON.stringify(e) + '\n'))
+    .then(async () => {
+      if (++logWrites % 200) return;
+      const st = await fsp.stat(LOG_FILE);
+      if (st.size <= LOG_MAX_BYTES) return;
+      const lines = (await fsp.readFile(LOG_FILE, 'utf8')).split('\n').filter(Boolean);
+      await fsp.writeFile(LOG_FILE, lines.slice(Math.floor(lines.length / 2)).join('\n') + '\n');
+    })
+    .catch((err) => console.error('활동 기록 저장 실패:', err.message));
+  return e;
+}
+async function readLogs() {
+  await logQueue;
+  let text = '';
+  try { text = await fsp.readFile(LOG_FILE, 'utf8'); } catch { return []; }
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    try { out.push(JSON.parse(line)); } catch { /* 깨진 줄은 건너뜀 */ }
+  }
+  return out;
+}
+const courseCtx = (c) => (c ? { courseId: c.id, courseName: c.name } : {});
+const studentCtx = (s) => (s ? { ...courseCtx(state.courses[s.courseId]), courseId: s.courseId, studentId: s.id, studentName: s.name, seat: s.seat } : {});
+const assignCtx = (id) => (id && state.assignments[id] ? { assignmentId: id, assignmentTitle: state.assignments[id].title } : {});
+
+// 날마다 state.json 사본을 남김 (14일치)
+async function snapshotState() {
+  try {
+    await fsp.mkdir(BACKUP_DIR, { recursive: true });
+    const day = new Date().toLocaleDateString('sv-SE', { timeZone: TIME_ZONE }); // YYYY-MM-DD
+    const file = path.join(BACKUP_DIR, `state-${day}.json`);
+    if (fs.existsSync(file)) return;
+    await fsp.writeFile(file, JSON.stringify(state));
+    const list = (await fsp.readdir(BACKUP_DIR)).filter((f) => /^state-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort();
+    for (const old of list.slice(0, Math.max(0, list.length - 14))) await fsp.rm(path.join(BACKUP_DIR, old), { force: true });
+  } catch (err) {
+    console.error('기록 사본 저장 실패:', err.message);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +282,7 @@ function publicFile(f) {
   return {
     id: f.id, kind: f.kind || 'file', url: f.url || null, name: f.name, ext: f.ext, size: f.size, mime: f.mime,
     uploadedAt: f.uploadedAt, assignmentId: f.assignmentId || null, late: !!f.late,
+    fromAssignment: f.assignmentId ? undefined : f.fromAssignment || undefined,
   };
 }
 function publicStudent(s) {
@@ -242,8 +302,11 @@ function publicCourse(c) {
     id: c.id, name: c.name, code: c.code, maxStudents: c.maxStudents,
     open: c.open !== false, createdAt: c.createdAt, sharedPc: !!c.sharedPc,
     sessionStartedAt: c.sessionStartedAt || null, sessionEndedAt: c.sessionEndedAt || null,
+    joinMode: c.joinMode || 'open',
   };
 }
+// 교사용: 학생 명단(roster) 포함 — 학생·참관자에게는 보내지 않음
+const masterCourse = (c) => ({ ...publicCourse(c), roster: c.roster || [] });
 const studentsOf = (courseId) =>
   Object.values(state.students).filter((s) => s.courseId === courseId).sort((a, b) => a.seat - b.seat);
 
@@ -285,13 +348,15 @@ const toMasters = (event, payload) => {
   if (!GUEST_EVENTS.has(event)) return;
   const cid = payload.courseId ?? (event.startsWith('course:') ? payload.id : undefined);
   const rooms = cid ? ['guest:all', `guest:${cid}`] : guestRooms();
-  if (rooms.length) io.to(rooms).emit(event, event === 'student:update' ? guestStudent(payload) : payload);
+  const out = event === 'student:update' ? guestStudent(payload) : event === 'course:update' ? (({ roster, ...rest }) => rest)(payload) : payload;
+  if (rooms.length) io.to(rooms).emit(event, out);
 };
 const toCourse = (courseId, event, payload) => io.to(`course:${courseId}`).emit(event, payload);
 const toStudent = (studentId, event, payload) => io.to(`student:${studentId}`).emit(event, payload);
 const pushStudent = (s) => toMasters('student:update', publicStudent(s));
 
 io.use((socket, next) => {
+  if (BOT_UA.test(socket.handshake.headers['user-agent'] || '')) return next(new Error('unauthorized'));
   const { role, token } = socket.handshake.auth || {};
   if (role === 'master' && masterTokens.has(token)) {
     socket.data.role = 'master';
@@ -309,7 +374,7 @@ io.use((socket, next) => {
     return next();
   }
   const g = role === 'guest' && guestByToken(token);
-  if (g) {
+  if (g && (!g.pin || String(socket.handshake.auth?.pin || '') === g.pin)) {
     socket.data.role = 'guest';
     socket.data.guestId = g.id;
     return next();
@@ -440,6 +505,20 @@ const toMastersOnly = (event, payload) => io.to('master').emit(event, payload);
 // ---------------------------------------------------------------------------
 // 주소(입장 토큰 등)가 다른 사이트나 학생 HTML 로 새어 나가지 않게
 app.use((req, res, next) => { res.setHeader('Referrer-Policy', 'no-referrer'); next(); });
+
+// 검색엔진·AI 수집기·링크 미리보기 차단
+//   1) 모든 응답에 '검색 결과·AI 학습에 쓰지 말 것' 표시 (X-Robots-Tag)
+//   2) robots.txt 로 전체 수집 금지
+//   3) 수집기로 밝히고 들어오는 요청은 화면·데이터 모두 거절
+// 수집기라고 밝히지 않는 프로그램까지 막을 수는 없으므로, 실제 보호는 로그인·PIN·입장 승인이 맡음
+const BOT_UA = /bot\b|bot\/|crawl|spider|slurp|facebookexternalhit|meta-externalagent|meta-externalfetcher|kakaotalk-scrap|scrap|embedly|preview|gptbot|chatgpt-user|oai-searchbot|claudebot|claude-user|claude-searchbot|claude-web|anthropic-ai|perplexitybot|perplexity-user|bytespider|ccbot|google-extended|googleother|google-inspectiontool|google-read-aloud|googlebot|bingbot|applebot|amazonbot|duckassist|cohere|diffbot|youbot|petalbot|yeti|daumoa|mediapartners|semrush|ahrefs|mj12/i;
+const isBot = (req) => BOT_UA.test(req.get('user-agent') || '');
+app.use((req, res, next) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet, noimageindex, noai, noimageai');
+  if (req.path === '/robots.txt') return res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+  if (isBot(req)) return res.status(403).type('text/plain; charset=utf-8').send('Not available');
+  next();
+});
 app.use(express.json({ limit: '100kb' }));
 
 function getToken(req, header) {
@@ -490,13 +569,44 @@ function findCourseByCode(code) {
   return code && Object.values(state.courses).find((c) => c.code === code);
 }
 
+// 입장 코드 맞히기 방지: 틀린 코드를 IP 당 10분에 30번 넘게 넣으면 잠시 막음
+const codeFails = new Map();
+function tooManyCodeTries(ip) {
+  const t = codeFails.get(ip);
+  if (t && Date.now() - t.since > 10 * 60000) codeFails.delete(ip);
+  return (codeFails.get(ip)?.n || 0) >= 30;
+}
+function codeFail(ip) {
+  const t = codeFails.get(ip) || { n: 0, since: Date.now() };
+  t.n++;
+  codeFails.set(ip, t);
+  if (codeFails.size > 10000) codeFails.clear();
+}
+// 명단 비교: 띄어쓰기는 무시
+const nameKey = (n) => String(n || '').replace(/\s+/g, '');
+const rosterHas = (c, name) => (c.roster || []).some((r) => nameKey(r) === nameKey(name));
+const JOIN_MODES = new Set(['open', 'approve', 'roster']);
+const publicRequest = (r) => ({ id: r.id, courseId: r.courseId, name: r.name, at: r.at, ip: r.ip });
+function createStudent(c, name, pinHash) {
+  const usedSeats = new Set(studentsOf(c.id).map((x) => x.seat));
+  let seat = 1;
+  while (usedSeats.has(seat)) seat++;
+  const s = {
+    id: newId(), courseId: c.id, name, seat, token: newToken(), key: newToken(), pinHash,
+    joinedAt: Date.now(), lastSeen: Date.now(), files: [],
+  };
+  state.students[s.id] = s;
+  return s;
+}
+
 app.post('/api/join/check', (req, res) => {
+  if (tooManyCodeTries(req.ip || 'unknown')) return res.status(429).json({ error: '시도가 너무 많습니다. 10분 후 다시 시도하세요.' });
   const c = findCourseByCode(req.body.code);
-  if (!c) return res.status(404).json({ error: '입장 코드가 올바르지 않습니다.' });
+  if (!c) { codeFail(req.ip || 'unknown'); return res.status(404).json({ error: '입장 코드가 올바르지 않습니다.' }); }
   const count = studentsOf(c.id).length;
   res.json({
     siteTitle: state.siteTitle, courseName: c.name, open: c.open !== false,
-    full: count >= c.maxStudents, sharedPc: !!c.sharedPc,
+    full: count >= c.maxStudents, sharedPc: !!c.sharedPc, joinMode: c.joinMode || 'open',
   });
 });
 
@@ -524,8 +634,9 @@ function rotateSession(s) {
 }
 
 app.post('/api/join', (req, res) => {
+  if (tooManyCodeTries(req.ip || 'unknown')) return res.status(429).json({ error: '시도가 너무 많습니다. 10분 후 다시 시도하세요.' });
   const c = findCourseByCode(req.body.code);
-  if (!c) return res.status(404).json({ error: '입장 코드가 올바르지 않습니다.' });
+  if (!c) { codeFail(req.ip || 'unknown'); return res.status(404).json({ error: '입장 코드가 올바르지 않습니다.' }); }
   const name = cleanText(req.body.name, 30);
   if (!name) return res.status(400).json({ error: '이름을 입력해 주세요.' });
   const pin = String(req.body.pin ?? '');
@@ -542,6 +653,7 @@ app.post('/api/join', (req, res) => {
     }
     if (same.pinHash && !verifyPassword(pin, same.pinHash)) {
       pinIpFail(ip);
+      logEvent('pin_fail', { ...studentCtx(same), ip });
       same.pinFails = (same.pinFails || 0) + 1;
       if (same.pinFails >= PIN_MAX_FAILS) { same.pinLockUntil = Date.now() + PIN_LOCK_MS; same.pinFails = 0; }
       saveState();
@@ -560,23 +672,108 @@ app.post('/api/join', (req, res) => {
     ensureKey(same);
     saveState();
     pushStudent(same);
+    logEvent('rejoin', { ...studentCtx(same), ip });
     return res.json({ token: same.token, studentId: same.id, key: same.key, reclaimed: true, sharedPc: !!c.sharedPc });
   }
   if (c.open === false) return res.status(403).json({ error: '현재 입장이 마감된 과목입니다.' });
   if (list.length >= c.maxStudents) return res.status(403).json({ error: `정원(${c.maxStudents}명)이 가득 찼습니다.` });
 
-  const usedSeats = new Set(list.map((s) => s.seat));
-  let seat = 1;
-  while (usedSeats.has(seat)) seat++;
-  const s = {
-    id: newId(), courseId: c.id, name, seat, token: newToken(), key: newToken(), pinHash: hashPassword(pin),
-    joinedAt: Date.now(), lastSeen: Date.now(), files: [],
-  };
-  state.students[s.id] = s;
+  const mode = c.joinMode || 'open';
+  if (mode === 'roster' && !rosterHas(c, name)) {
+    logEvent('join_denied', { ...courseCtx(c), studentName: name, detail: '명단에 없는 이름', ip });
+    return res.status(403).json({ error: '선생님이 등록한 명단에 없는 이름입니다. 이름을 정확히 입력했는지 확인하고, 계속 안 되면 선생님께 말씀해 주세요.' });
+  }
+  if (mode === 'approve') {
+    // 선생님이 승인할 때까지 대기. 같은 이름으로 다시 요청하면 새 요청으로 바꿈
+    for (const r of Object.values(state.joinRequests)) if (r.courseId === c.id && nameKey(r.name) === nameKey(name) && r.status === 'pending') delete state.joinRequests[r.id];
+    const pending = Object.values(state.joinRequests).filter((r) => r.courseId === c.id && r.status === 'pending');
+    if (pending.length >= 100) return res.status(429).json({ error: '승인을 기다리는 학생이 너무 많습니다. 잠시 후 다시 시도하세요.' });
+    const r = { id: newId(), courseId: c.id, name, pinHash: hashPassword(pin), token: newToken(), at: Date.now(), ip, status: 'pending' };
+    state.joinRequests[r.id] = r;
+    saveState();
+    toMastersOnly('join:request', publicRequest(r));
+    logEvent('join_request', { ...courseCtx(c), studentName: name, ip });
+    return res.status(202).json({ pending: true, requestToken: r.token, sharedPc: !!c.sharedPc });
+  }
+  const s = createStudent(c, name, hashPassword(pin));
   saveState();
   pushStudent(s);
+  logEvent('join', { ...studentCtx(s), ip });
   res.json({ token: s.token, studentId: s.id, key: s.key, sharedPc: !!c.sharedPc });
 });
+
+// 승인 대기 중인 학생 화면이 몇 초마다 물어봄
+app.post('/api/join/status', (req, res) => {
+  const t = String(req.body?.requestToken || '');
+  const r = t && Object.values(state.joinRequests).find((x) => x.token === t);
+  if (!r) return res.status(404).json({ error: '입장 요청이 없어졌습니다. 다시 입장해 주세요.' });
+  if (r.status === 'pending') return res.json({ status: 'pending' });
+  delete state.joinRequests[r.id];
+  saveState();
+  if (r.status === 'rejected') return res.json({ status: 'rejected' });
+  const s = state.students[r.studentId];
+  if (!s) return res.status(404).json({ error: '입장 요청이 없어졌습니다. 다시 입장해 주세요.' });
+  res.json({ status: 'approved', token: s.token, studentId: s.id, key: s.key, sharedPc: !!state.courses[s.courseId]?.sharedPc });
+});
+
+function approveRequest(r) {
+  const c = state.courses[r.courseId];
+  if (!c) return '과목이 없습니다.';
+  const list = studentsOf(c.id);
+  if (list.some((x) => nameKey(x.name) === nameKey(r.name))) return `이미 '${r.name}' 학생이 있습니다. 거절하고 이름을 바꿔 다시 들어오게 해 주세요.`;
+  if (list.length >= c.maxStudents) return `정원(${c.maxStudents}명)이 가득 찼습니다. 설정에서 정원을 늘려 주세요.`;
+  const s = createStudent(c, r.name, r.pinHash);
+  r.status = 'approved';
+  r.studentId = s.id;
+  r.resolvedAt = Date.now();
+  pushStudent(s);
+  toMastersOnly('join:resolve', { id: r.id });
+  logEvent('join_approve', { ...studentCtx(s), ip: r.ip });
+  return null;
+}
+app.post('/api/master/join-requests/:id/approve', requireMaster, (req, res) => {
+  const r = state.joinRequests[req.params.id];
+  if (!r || r.status !== 'pending') return res.status(404).json({ error: '이미 처리했거나 없어진 요청입니다.' });
+  const err = approveRequest(r);
+  if (err) return res.status(409).json({ error: err });
+  saveState();
+  res.json({ ok: true });
+});
+app.post('/api/master/join-requests/:id/reject', requireMaster, (req, res) => {
+  const r = state.joinRequests[req.params.id];
+  if (!r || r.status !== 'pending') return res.status(404).json({ error: '이미 처리했거나 없어진 요청입니다.' });
+  r.status = 'rejected';
+  r.resolvedAt = Date.now();
+  saveState();
+  toMastersOnly('join:resolve', { id: r.id });
+  logEvent('join_reject', { ...courseCtx(state.courses[r.courseId]), studentName: r.name, ip: r.ip });
+  res.json({ ok: true });
+});
+app.post('/api/master/courses/:id/join-requests/approve-all', requireMaster, (req, res) => {
+  const c = getCourse(req, res);
+  if (!c) return;
+  let approved = 0;
+  const errors = [];
+  for (const r of Object.values(state.joinRequests).filter((x) => x.courseId === c.id && x.status === 'pending').sort((a, b) => a.at - b.at)) {
+    const err = approveRequest(r);
+    if (err) errors.push(`${r.name}: ${err}`); else approved++;
+  }
+  saveState();
+  res.json({ approved, errors });
+});
+// 오래된 요청 정리: 대기 2시간, 처리된 것 10분
+setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+  for (const r of Object.values(state.joinRequests)) {
+    if ((r.status === 'pending' && now - r.at > 2 * 3600000) || (r.status !== 'pending' && now - (r.resolvedAt || r.at) > 10 * 60000)) {
+      if (r.status === 'pending') toMastersOnly('join:resolve', { id: r.id });
+      delete state.joinRequests[r.id];
+      changed = true;
+    }
+  }
+  if (changed) saveState();
+}, 60000).unref();
 
 // 개인 입장 링크(/s/<key>): 입장 코드·이름·PIN 없이 본인 자리로 (기기 여러 대에서 같이 사용 가능)
 app.get('/s/:key', (req, res) => res.redirect(`/student?k=${encodeURIComponent(req.params.key)}`));
@@ -585,6 +782,7 @@ app.post('/api/join/key', (req, res) => {
   const s = k && Object.values(state.students).find((x) => x.key === k);
   if (!s || !state.courses[s.courseId]) return res.status(404).json({ error: '개인 링크가 올바르지 않거나 다시 만들어졌습니다. 선생님께 새 링크를 받거나, 입장 코드와 이름·PIN으로 들어오세요.' });
   const c = state.courses[s.courseId];
+  logEvent('key_login', { ...studentCtx(s), ip: req.ip });
   res.json({ token: s.token, studentId: s.id, key: s.key, code: c.code, sharedPc: !!c.sharedPc });
 });
 
@@ -634,9 +832,14 @@ app.patch('/api/student/name', requireStudent, (req, res) => {
   if (studentsOf(req.course.id).some((s) => s.id !== req.student.id && s.name === name)) {
     return res.status(409).json({ error: '같은 이름의 학생이 이미 있습니다.' });
   }
+  if ((req.course.joinMode || 'open') === 'roster' && !rosterHas(req.course, name)) {
+    return res.status(403).json({ error: '명단으로 입장하는 과목이라 선생님 명단에 있는 이름으로만 바꿀 수 있습니다.' });
+  }
+  const before = req.student.name;
   req.student.name = name;
   saveState();
   pushStudent(req.student);
+  logEvent('rename', { ...studentCtx(req.student), detail: `${before} → ${name}` });
   res.json({ student: publicStudent(req.student) });
 });
 
@@ -703,6 +906,7 @@ app.post('/api/student/upload', requireStudent, (req, res) => {
     saveState();
     pushStudent(s);
     touchTeamOf(s);
+    if (req.files?.length) logEvent('upload', { ...studentCtx(s), ...assignCtx(pick.a?.id), late: pick.late || undefined, files: req.files.map((f) => ({ name: f.originalname, size: f.size })), ip: req.ip });
     res.json({ student: publicStudent(s) });
     // 교사가 열어볼 때 바로 보이도록 문서는 미리 PDF 로 변환 (백그라운드, 순차 처리)
     if (canConvert) {
@@ -751,18 +955,56 @@ app.post('/api/student/links', requireStudent, (req, res) => {
   saveState();
   pushStudent(s);
   touchTeamOf(s);
+  logEvent('link', { ...studentCtx(s), ...assignCtx(pick.a?.id), late: pick.late || undefined, links: s.files.slice(-fresh.length).map((f) => ({ name: f.name, url: f.url })), ip: req.ip });
   res.json({ student: publicStudent(s), added: fresh.length, skipped });
 });
 
-async function removeFileRecord(s, fileId) {
+// ---------------------------------------------------------------------------
+// 휴지통: 지운 제출물은 바로 없애지 않고 TRASH_DAYS 일 동안 보관 (되살리기·내려받기 가능)
+// ---------------------------------------------------------------------------
+async function trashFile(s, f, reason, by) {
+  const id = newId();
+  let stored = null;
+  if (f.stored) {
+    const abs = path.join(UPLOAD_DIR, f.stored);
+    const dest = path.join(TRASH_DIR, `${id}${f.ext ? '.' + f.ext : ''}`);
+    try {
+      await fsp.mkdir(TRASH_DIR, { recursive: true });
+      await fsp.rename(abs, dest);
+      stored = path.relative(DATA_DIR, dest);
+    } catch { /* 원본이 이미 없으면 기록만 남김 */ }
+    await fsp.rm(abs + '.pdf', { force: true });
+  }
+  const c = state.courses[s.courseId];
+  state.trash[id] = {
+    id, file: { ...f }, stored, deletedAt: Date.now(), reason, by,
+    courseId: s.courseId, courseName: c?.name || '', studentId: s.id, studentName: s.name, seat: s.seat,
+    assignmentTitle: state.assignments[f.assignmentId]?.title || '',
+  };
+  return state.trash[id];
+}
+const publicTrash = (t) => ({
+  id: t.id, name: t.file.name, kind: t.file.kind || 'file', url: t.file.url || null, ext: t.file.ext, size: t.file.size,
+  uploadedAt: t.file.uploadedAt, late: !!t.file.late, deletedAt: t.deletedAt, expiresAt: t.deletedAt + TRASH_DAYS * 86400000,
+  reason: t.reason, by: t.by, courseId: t.courseId, courseName: state.courses[t.courseId]?.name || t.courseName,
+  studentId: t.studentId, studentName: t.studentName, seat: t.seat, assignmentTitle: t.assignmentTitle,
+  hasFile: !!t.stored, canRestore: !!state.students[t.studentId],
+});
+async function purgeTrash(t) {
+  if (t.stored) await fsp.rm(path.join(DATA_DIR, t.stored), { force: true });
+  delete state.trash[t.id];
+}
+const fileLog = (f) => ({ name: f.name, size: f.size, kind: f.kind || 'file', ...(f.url ? { url: f.url } : {}), ...assignCtx(f.assignmentId) });
+
+// by: 'student' | 'teacher', reason: 사람이 읽는 설명 (활동 기록·휴지통에 표시)
+async function removeFileRecord(s, fileId, reason = '삭제', by = 'teacher') {
   const idx = s.files.findIndex((f) => f.id === fileId);
   if (idx < 0) return false;
-  const [f] = s.files.splice(idx, 1);
+  const f = s.files[idx];
+  await trashFile(s, f, reason, by);
+  s.files.splice(s.files.indexOf(f), 1);
   dropAnalysis(f.id);
-  if (!f.stored) return true; // 링크
-  const abs = path.join(UPLOAD_DIR, f.stored);
-  await fsp.rm(abs, { force: true });
-  await fsp.rm(abs + '.pdf', { force: true });
+  logEvent('file_delete', { ...studentCtx(s), ...fileLog(f), by, reason });
   return true;
 }
 
@@ -770,7 +1012,7 @@ app.delete('/api/student/files/:fileId', requireStudent, async (req, res) => {
   const f = req.student.files.find((x) => x.id === req.params.fileId);
   const a = f?.assignmentId && state.assignments[f.assignmentId];
   if (a && assignmentState(a) === 'closed') return res.status(403).json({ error: '마감된 과제의 제출물은 지울 수 없습니다.' });
-  if (!(await removeFileRecord(req.student, req.params.fileId))) return res.status(404).json({ error: '파일이 없습니다.' });
+  if (!(await removeFileRecord(req.student, req.params.fileId, '학생이 직접 삭제', 'student'))) return res.status(404).json({ error: '파일이 없습니다.' });
   saveState();
   pushStudent(req.student);
   touchTeamOf(req.student);
@@ -924,14 +1166,25 @@ app.post('/api/master/login', (req, res) => {
   if (tooManyLoginFails(ip)) {
     return res.status(429).json({ error: '로그인 시도가 너무 많습니다. 15분 후 다시 시도하세요.' });
   }
+  const ua = String(req.get('user-agent') || '').slice(0, 160);
   if (!verifyPassword(req.body.password || '', state.passwordHash)) {
     recordLoginFail(ip);
+    logEvent('teacher_login_fail', { ip, ua });
     return res.status(401).json({ error: '비밀번호가 올바르지 않습니다.' });
   }
   loginFails.delete(ip);
   const token = newToken();
   masterTokens.add(token);
+  logEvent('teacher_login', { ip, ua });
   res.json({ token });
+});
+
+// 모든 기기에서 교사 로그아웃 (지금 이 기기도 다시 로그인해야 함)
+app.post('/api/master/logout-all', requireMaster, (req, res) => {
+  masterTokens.clear();
+  io.in('master').disconnectSockets(true);
+  logEvent('teacher_logout_all', { ip: req.ip });
+  res.json({ ok: true });
 });
 
 app.post('/api/master/logout', requireMaster, (req, res) => {
@@ -945,14 +1198,23 @@ app.post('/api/master/password', requireMaster, (req, res) => {
   state.passwordHash = hashPassword(pw);
   delete state.usingDefaultPassword;
   saveState();
+  // 비밀번호를 바꾸면 다른 기기의 로그인은 모두 끊음 (지금 기기만 유지)
+  const mine = getToken(req, 'x-master-token');
+  masterTokens.clear();
+  masterTokens.add(mine);
+  for (const sock of io.sockets.sockets.values()) {
+    if (sock.data.role === 'master' && sock.handshake.auth?.token !== mine) sock.disconnect(true);
+  }
+  logEvent('password_change', { ip: req.ip });
   res.json({ ok: true });
 });
 
 app.get('/api/master/state', requireMaster, (req, res) => {
   res.json({
     siteTitle: state.siteTitle,
-    courses: Object.values(state.courses).sort((a, b) => a.createdAt - b.createdAt).map(publicCourse),
+    courses: Object.values(state.courses).sort((a, b) => a.createdAt - b.createdAt).map(masterCourse),
     students: Object.values(state.students).map(publicStudent),
+    joinRequests: Object.values(state.joinRequests).filter((r) => r.status === 'pending').map(publicRequest),
     materials: Object.values(state.materials).map(publicMaterial),
     assignments: Object.values(state.assignments).map(publicAssignment),
     iceServers: ICE_SERVERS,
@@ -995,11 +1257,12 @@ app.post('/api/master/courses', requireMaster, (req, res) => {
   const c = {
     id: newId(), name, code: newJoinCode(), maxStudents: clampMax(req.body.maxStudents),
     open: true, createdAt: Date.now(),
+    joinMode: JOIN_MODES.has(req.body.joinMode) && req.body.joinMode !== 'roster' ? req.body.joinMode : 'approve', // 새 과목은 기본으로 교사 승인 후 입장
   };
   state.courses[c.id] = c;
   saveState();
-  toMasters('course:update', publicCourse(c));
-  res.json({ course: publicCourse(c) });
+  toMasters('course:update', masterCourse(c));
+  res.json({ course: masterCourse(c) });
 });
 
 function getCourse(req, res) {
@@ -1027,10 +1290,22 @@ app.patch('/api/master/courses/:id', requireMaster, (req, res) => {
   }
   if (req.body.open !== undefined) c.open = !!req.body.open;
   if (req.body.sharedPc !== undefined) c.sharedPc = !!req.body.sharedPc; // 공용 PC 모드: 학생 기기에 입장 정보를 남기지 않음
+  // 입장 방식: open(코드만 알면) / approve(교사 승인 후) / roster(명단에 있는 이름만)
+  const mode = req.body.joinMode !== undefined ? req.body.joinMode : (c.joinMode || 'open');
+  if (!JOIN_MODES.has(mode)) return res.status(400).json({ error: '입장 방식이 올바르지 않습니다.' });
+  let roster = c.roster || [];
+  if (req.body.roster !== undefined) {
+    const raw = Array.isArray(req.body.roster) ? req.body.roster : String(req.body.roster).split(/[\n,]/);
+    const seen = new Set();
+    roster = raw.map((n) => cleanText(n, 30)).filter((n) => n && !seen.has(nameKey(n)) && seen.add(nameKey(n))).slice(0, 300);
+  }
+  if (mode === 'roster' && !roster.length) return res.status(400).json({ error: '명단 입장을 쓰려면 학생 이름을 한 명 이상 넣어 주세요.' });
+  c.joinMode = mode;
+  c.roster = roster;
   saveState();
-  toMasters('course:update', publicCourse(c));
+  toMasters('course:update', masterCourse(c));
   toCourse(c.id, 'course:update', publicCourse(c));
-  res.json({ course: publicCourse(c) });
+  res.json({ course: masterCourse(c) });
 });
 
 app.post('/api/master/courses/:id/regen-code', requireMaster, (req, res) => {
@@ -1038,8 +1313,8 @@ app.post('/api/master/courses/:id/regen-code', requireMaster, (req, res) => {
   if (!c) return;
   c.code = newJoinCode();
   saveState();
-  toMasters('course:update', publicCourse(c));
-  res.json({ course: publicCourse(c) });
+  toMasters('course:update', masterCourse(c));
+  res.json({ course: masterCourse(c) });
 });
 
 // 수업 시작: 새 입장 코드 발급 + 입장·제출 열기 (이미 입장한 학생은 그대로 유지)
@@ -1057,9 +1332,9 @@ app.post('/api/master/courses/:id/start', requireMaster, (req, res) => {
     toMasters('material:update', publicMaterial(m));
   }
   saveState();
-  toMasters('course:update', publicCourse(c));
+  toMasters('course:update', masterCourse(c));
   toCourse(c.id, 'course:update', publicCourse(c));
-  res.json({ course: publicCourse(c) });
+  res.json({ course: masterCourse(c) });
 });
 
 // 수업 종료: 입장·제출 마감 (코드를 알아도 새로 들어오거나 제출할 수 없음)
@@ -1069,13 +1344,14 @@ app.post('/api/master/courses/:id/end', requireMaster, (req, res) => {
   c.open = false;
   c.sessionEndedAt = Date.now();
   saveState();
-  toMasters('course:update', publicCourse(c));
+  toMasters('course:update', masterCourse(c));
   toCourse(c.id, 'course:update', publicCourse(c));
-  res.json({ course: publicCourse(c) });
+  res.json({ course: masterCourse(c) });
 });
 
-async function removeStudent(s) {
-  for (const f of s.files) dropAnalysis(f.id);
+async function removeStudent(s, reason = '학생 삭제') {
+  for (const f of [...s.files]) { await trashFile(s, f, reason, 'teacher'); dropAnalysis(f.id); }
+  logEvent('student_delete', { ...studentCtx(s), count: s.files.length, reason });
   dropMessages((m) => m.studentId === s.id);
   const team = teamOf(s.id);
   if (team) { team.memberIds = team.memberIds.filter((id) => id !== s.id); emitTeam(team); }
@@ -1088,11 +1364,11 @@ async function removeStudent(s) {
 }
 
 // 제출물만 비우기: 학생 등록(이름·PIN·전용 링크)은 그대로 두고 파일·링크만 삭제 (match 로 범위 지정)
-async function clearSubmissions(courseId, match = () => true) {
+async function clearSubmissions(courseId, match = () => true, reason = '제출물 비우기') {
   let removed = 0;
   for (const s of studentsOf(courseId)) {
     const ids = s.files.filter(match).map((f) => f.id);
-    for (const id of ids) if (await removeFileRecord(s, id)) removed++;
+    for (const id of ids) if (await removeFileRecord(s, id, reason, 'teacher')) removed++;
     if (ids.length) { pushStudent(s); toStudent(s.id, 'student:update', publicStudent(s)); }
     if (ids.length) touchTeamOf(s);
   }
@@ -1102,19 +1378,24 @@ async function clearSubmissions(courseId, match = () => true) {
 app.post('/api/master/courses/:id/clear-submissions', requireMaster, async (req, res) => {
   const c = getCourse(req, res);
   if (!c) return;
-  res.json({ removed: await clearSubmissions(c.id) });
+  const removed = await clearSubmissions(c.id);
+  logEvent('clear_submissions', { ...courseCtx(c), count: removed });
+  res.json({ removed });
 });
 app.post('/api/master/assignments/:id/clear-submissions', requireMaster, async (req, res) => {
   const a = state.assignments[req.params.id];
   if (!a) return res.status(404).json({ error: '과제를 찾을 수 없습니다.' });
-  res.json({ removed: await clearSubmissions(a.courseId, (f) => f.assignmentId === a.id) });
+  const removed = await clearSubmissions(a.courseId, (f) => f.assignmentId === a.id, `제출물 비우기 (${a.title})`);
+  logEvent('clear_submissions', { ...courseCtx(state.courses[a.courseId]), ...assignCtx(a.id), count: removed });
+  res.json({ removed });
 });
 
 // 과목 초기화: 학생/파일 전부 삭제 (과목 설정은 유지)
 app.post('/api/master/courses/:id/clear', requireMaster, async (req, res) => {
   const c = getCourse(req, res);
   if (!c) return;
-  for (const s of studentsOf(c.id)) await removeStudent(s);
+  logEvent('course_clear', courseCtx(c));
+  for (const s of studentsOf(c.id)) await removeStudent(s, '과목 초기화');
   await fsp.rm(path.join(UPLOAD_DIR, c.id), { recursive: true, force: true });
   // 보낸 자료는 과목 콘텐츠이므로 유지하고, 학생별 확인 기록과 개별 대상만 초기화
   for (const m of materialsOfCourse(c.id)) {
@@ -1129,8 +1410,10 @@ app.post('/api/master/courses/:id/clear', requireMaster, async (req, res) => {
 app.delete('/api/master/courses/:id', requireMaster, async (req, res) => {
   const c = getCourse(req, res);
   if (!c) return;
-  for (const s of studentsOf(c.id)) await removeStudent(s);
+  logEvent('course_delete', courseCtx(c));
+  for (const s of studentsOf(c.id)) await removeStudent(s, '과목 삭제');
   await fsp.rm(path.join(UPLOAD_DIR, c.id), { recursive: true, force: true });
+  for (const r of Object.values(state.joinRequests)) if (r.courseId === c.id) delete state.joinRequests[r.id];
   for (const m of materialsOfCourse(c.id)) delete state.materials[m.id];
   for (const a of assignmentsOf(c.id)) delete state.assignments[a.id];
   dropMessages((m) => m.courseId === c.id);
@@ -1149,7 +1432,7 @@ app.delete('/api/master/courses/:id', requireMaster, async (req, res) => {
 app.delete('/api/master/students/:id', requireMaster, async (req, res) => {
   const s = state.students[req.params.id];
   if (!s) return res.status(404).json({ error: '학생을 찾을 수 없습니다.' });
-  await removeStudent(s);
+  await removeStudent(s, '교사가 학생 삭제');
   saveState();
   res.json({ ok: true });
 });
@@ -1166,7 +1449,7 @@ app.post('/api/master/students/:id/reviewed', requireMaster, (req, res) => {
 
 app.delete('/api/master/students/:id/files/:fileId', requireMaster, async (req, res) => {
   const s = state.students[req.params.id];
-  if (!s || !(await removeFileRecord(s, req.params.fileId))) return res.status(404).json({ error: '파일이 없습니다.' });
+  if (!s || !(await removeFileRecord(s, req.params.fileId, '교사가 삭제', 'teacher'))) return res.status(404).json({ error: '파일이 없습니다.' });
   saveState();
   pushStudent(s);
   toStudent(s.id, 'student:update', publicStudent(s));
@@ -1872,6 +2155,7 @@ app.post('/api/master/courses/:id/assignments', requireMaster, (req, res) => {
   state.assignments[a.id] = a;
   saveState();
   pushAssignment(a);
+  logEvent('assignment_create', { ...courseCtx(c), ...assignCtx(a.id) });
   res.json({ assignment: publicAssignment(a) });
 });
 app.patch('/api/master/assignments/:id', requireMaster, (req, res) => {
@@ -1889,10 +2173,13 @@ app.patch('/api/master/assignments/:id', requireMaster, (req, res) => {
 app.delete('/api/master/assignments/:id', requireMaster, (req, res) => {
   const a = state.assignments[req.params.id];
   if (!a) return res.status(404).json({ error: '과제를 찾을 수 없습니다.' });
+  logEvent('assignment_delete', { ...courseCtx(state.courses[a.courseId]), ...assignCtx(a.id),
+    count: studentsOf(a.courseId).reduce((n, s) => n + s.files.filter((f) => f.assignmentId === a.id).length, 0) });
   delete state.assignments[a.id];
   for (const s of studentsOf(a.courseId)) {
     let changed = false;
-    for (const f of s.files) if (f.assignmentId === a.id) { f.assignmentId = null; f.late = false; changed = true; }
+    // 어느 과제였는지는 남겨 둠 (ZIP 의 '기타/삭제된 과제_이름' 폴더, 화면 표시)
+    for (const f of s.files) if (f.assignmentId === a.id) { f.assignmentId = null; f.late = false; f.fromAssignment = a.title; changed = true; }
     if (changed) { pushStudent(s); toStudent(s.id, 'student:update', publicStudent(s)); }
   }
   saveState();
@@ -2308,7 +2595,17 @@ app.delete('/api/master/inbox/:id', requireMaster, (req, res) => {
 // ---------------------------------------------------------------------------
 // 참관(게스트) 링크 관리 + 참관자용 읽기 전용 상태
 // ---------------------------------------------------------------------------
-const publicGuest = (g) => ({ id: g.id, token: g.token, label: g.label, courseId: g.courseId, createdAt: g.createdAt, expiresAt: g.expiresAt });
+const publicGuest = (g) => ({ id: g.id, token: g.token, label: g.label, courseId: g.courseId, createdAt: g.createdAt, expiresAt: g.expiresAt, pin: g.pin || null, lastViewAt: g.lastViewAt || null });
+// 참관 PIN: 링크와 따로 알려 주는 숫자 4자리. 10번 틀리면 링크를 막음 (링크가 퍼져도 PIN 없이는 못 봄)
+function guestPinOk(g, pin, ip) {
+  if (!g.pin) return true;
+  if (String(pin || '') === g.pin) { g.pinFails = 0; return true; }
+  g.pinFails = (g.pinFails || 0) + 1;
+  logEvent('guest_pin_fail', { ...courseCtx(state.courses[g.courseId]), label: g.label, ip });
+  if (g.pinFails >= 10) { g.expiresAt = Date.now(); logEvent('guest_view', { label: g.label, detail: 'PIN 을 10번 틀려 링크를 막음', ip }); }
+  saveState();
+  return false;
+}
 const pushGuests = () => toMasters('guests:update', Object.values(state.guests).map(publicGuest));
 function dropGuest(id) {
   delete state.guests[id];
@@ -2322,9 +2619,11 @@ app.post('/api/master/guests', requireMaster, (req, res) => {
   const g = {
     id: newId(), token: newToken(), label: cleanText(req.body?.label, 40) || '참관자',
     courseId, createdAt: Date.now(), expiresAt: Date.now() + hours * 3600000,
+    pin: String(crypto.randomInt(10000)).padStart(4, '0'),
   };
   state.guests[g.id] = g;
   saveState();
+  logEvent('guest_create', { ...courseCtx(state.courses[courseId]), label: g.label, detail: `${hours}시간` });
   pushGuests();
   res.json({ guest: publicGuest(g) });
 });
@@ -2347,6 +2646,15 @@ setInterval(() => {
 app.get('/api/guest/state', (req, res) => {
   const g = guestByToken(getToken(req, 'x-master-token'));
   if (!g) return res.status(401).json({ error: '참관 링크가 만료되었거나 취소되었습니다.' });
+  if (!guestPinOk(g, req.get('x-guest-pin'), req.ip)) {
+    return res.status(401).json({ error: req.get('x-guest-pin') ? '참관 PIN 이 맞지 않습니다.' : '참관 PIN 을 입력해 주세요.', needPin: true });
+  }
+  if (!g.lastViewAt || Date.now() - g.lastViewAt > 10 * 60000) {
+    logEvent('guest_view', { ...courseCtx(state.courses[g.courseId]), label: g.label, ip: req.ip, ua: String(req.get('user-agent') || '').slice(0, 160) });
+    g.lastViewAt = Date.now();
+    saveState();
+    pushGuests();
+  }
   const courses = Object.values(state.courses).filter((c) => guestSees(g, c.id));
   const ids = new Set(courses.map((c) => c.id));
   res.json({
@@ -2455,12 +2763,24 @@ app.get('/api/master/courses/:id/zip', requireMaster, (req, res) => {
     for (const s of students) {
       if (!s.files.length) continue;
       const base = `${courseName}/${studentFolder(s)}/`;
-      if (!folders.size) { appendStudentFiles(archive, s, base); continue; }
+      // 과제 없이 낸 것: 지워진 과제에 냈던 파일은 '삭제된 과제_이름' 폴더로 따로
+      const appendOther = (prefix) => {
+        const files = filesOf(s, null);
+        const groups = new Map();
+        for (const f of files) {
+          const k = f.fromAssignment ? safeFsName(`삭제된 과제_${f.fromAssignment}`) + '/' : '';
+          if (!groups.has(k)) groups.set(k, []);
+          groups.get(k).push(f);
+        }
+        for (const [k, list] of groups) appendStudentFiles(archive, s, prefix + k, list);
+      };
+      if (!folders.size) { appendOther(base); continue; }
       // 과제가 있으면 학생 폴더 안을 과제별로 나눔
-      for (const [id, folder] of [...folders, [null, '기타']]) {
+      for (const [id, folder] of folders) {
         const files = filesOf(s, id);
         if (files.length) appendStudentFiles(archive, s, `${base}${folder}/`, files);
       }
+      if (filesOf(s, null).length) appendOther(`${base}기타/`);
     }
     const summary = [csvRow(['자리', '이름', ...list.map((a) => a.title), '제출 파일 수', '파일 목록'])]
       .concat(students.map((s) => csvRow([s.seat, s.name, ...list.map((a) => submitStatus(filesOf(s, a.id))),
@@ -2543,6 +2863,175 @@ app.get('/api/master/students/:id/zip', requireMaster, (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 휴지통 (교사 전용)
+// ---------------------------------------------------------------------------
+app.get('/api/master/trash', requireMaster, (req, res) => {
+  const items = Object.values(state.trash).sort((a, b) => b.deletedAt - a.deletedAt).map(publicTrash);
+  res.json({ items, days: TRASH_DAYS });
+});
+app.post('/api/master/trash/:id/restore', requireMaster, async (req, res) => {
+  const t = state.trash[req.params.id];
+  if (!t) return res.status(404).json({ error: '휴지통에 없는 항목입니다.' });
+  const s = state.students[t.studentId];
+  if (!s) return res.status(409).json({ error: '학생 등록이 지워져 되살릴 수 없습니다. ⬇️ 내려받기로 파일을 받아 주세요.' });
+  const f = { ...t.file };
+  if (s.files.some((x) => x.id === f.id)) f.id = newId();
+  if (f.assignmentId && !state.assignments[f.assignmentId]) f.assignmentId = null; // 과제가 지워졌으면 '기타'로
+  if (t.stored) {
+    const dir = path.join(UPLOAD_DIR, s.courseId, s.id);
+    const dest = path.join(dir, `${f.id}${f.ext ? '.' + f.ext : ''}`);
+    try {
+      await fsp.mkdir(dir, { recursive: true });
+      await fsp.rename(path.join(DATA_DIR, t.stored), dest);
+    } catch {
+      return res.status(500).json({ error: '파일을 옮기지 못했습니다. 잠시 후 다시 시도해 주세요.' });
+    }
+    f.stored = path.relative(UPLOAD_DIR, dest);
+    if (canConvert && CONVERTIBLE_EXT.has(f.ext)) convertToPdf(dest).catch(() => {});
+  } else if (f.kind !== 'link') {
+    return res.status(410).json({ error: '파일 원본이 남아 있지 않아 되살릴 수 없습니다.' });
+  }
+  s.files.push(f);
+  s.files.sort((a, b) => a.uploadedAt - b.uploadedAt);
+  delete state.trash[t.id];
+  saveState();
+  pushStudent(s);
+  toStudent(s.id, 'student:update', publicStudent(s));
+  touchTeamOf(s);
+  logEvent('trash_restore', { ...studentCtx(s), ...fileLog(f) });
+  res.json({ ok: true, studentId: s.id });
+});
+app.delete('/api/master/trash/:id', requireMaster, async (req, res) => {
+  const t = state.trash[req.params.id];
+  if (!t) return res.status(404).json({ error: '휴지통에 없는 항목입니다.' });
+  await purgeTrash(t);
+  saveState();
+  logEvent('trash_purge', { courseId: t.courseId, courseName: t.courseName, studentId: t.studentId, studentName: t.studentName, seat: t.seat, name: t.file.name, assignmentTitle: t.assignmentTitle });
+  res.json({ ok: true });
+});
+app.get('/trash/:id', requireMaster, (req, res) => {
+  const t = state.trash[req.params.id];
+  if (!t) return res.status(404).send('휴지통에 없는 항목입니다.');
+  if (t.file.kind === 'link') return res.redirect(302, t.file.url);
+  if (!t.stored) return res.status(410).send('파일 원본이 남아 있지 않습니다.');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.download(path.join(DATA_DIR, t.stored), t.file.name);
+});
+// 휴지통 전체 ZIP: 휴지통/과목/01_이름/과제/파일
+app.get('/api/master/trash/zip', requireMaster, (req, res) => {
+  sendZip(res, `휴지통_${stamp()}.zip`, async (archive) => {
+    const used = new Set();
+    const rows = [csvRow(['과목', '자리', '이름', '과제', '파일', '제출 시각', '삭제 시각', '삭제 이유', '자동 삭제 예정'])];
+    for (const t of Object.values(state.trash).sort((a, b) => a.deletedAt - b.deletedAt)) {
+      const p = publicTrash(t);
+      rows.push(csvRow([p.courseName, p.seat, p.studentName, p.assignmentTitle || '기타', p.kind === 'link' ? `${p.name} (${p.url})` : p.name,
+        fmtTime(p.uploadedAt), fmtTime(p.deletedAt), p.reason, fmtTime(p.expiresAt)]));
+      if (!t.stored) continue;
+      const dir = `휴지통/${safeFsName(p.courseName || '과목')}/${safeFsName(`${String(p.seat).padStart(2, '0')}_${p.studentName}`)}/${safeFsName(p.assignmentTitle || '기타')}/`;
+      let name = safeFsName(t.file.name);
+      const base = name.replace(/(\.[^.]*)?$/, '');
+      const ext = name.slice(base.length);
+      for (let i = 2; used.has((dir + name).toLowerCase()); i++) name = `${base} (${i})${ext}`;
+      used.add((dir + name).toLowerCase());
+      const abs = path.join(DATA_DIR, t.stored);
+      if (fs.existsSync(abs)) archive.file(abs, { name: dir + name });
+    }
+    archive.append('\ufeff' + rows.join('\r\n'), { name: '휴지통/목록.csv' });
+  });
+});
+// 7일이 지난 항목은 자동 삭제 (1시간마다 확인)
+async function expireTrash() {
+  const limit = Date.now() - TRASH_DAYS * 86400000;
+  const old = Object.values(state.trash).filter((t) => t.deletedAt < limit);
+  for (const t of old) await purgeTrash(t);
+  if (old.length) { saveState(); logEvent('trash_expire', { count: old.length }); }
+}
+setInterval(() => { expireTrash().catch(() => {}); snapshotState(); }, 3600000).unref();
+
+// ---------------------------------------------------------------------------
+// 활동 기록 (교사 전용): 과목·학생·종류·검색어로 거르기, CSV 내려받기
+// ---------------------------------------------------------------------------
+const LOG_LABELS = {
+  join: '입장(처음)', rejoin: '재입장(PIN)', key_login: '개인 링크 입장', join_request: '입장 승인 요청',
+  join_approve: '입장 승인', join_reject: '입장 거절', join_denied: '입장 거부', pin_fail: 'PIN 틀림', rename: '이름 변경',
+  upload: '파일 제출', link: '링크 제출', file_delete: '제출물 삭제', clear_submissions: '제출물 비우기',
+  student_delete: '학생 삭제', course_clear: '과목 초기화', course_delete: '과목 삭제',
+  assignment_create: '과제 만들기', assignment_delete: '과제 삭제',
+  trash_restore: '휴지통에서 되살림', trash_purge: '휴지통에서 영구 삭제', trash_expire: '휴지통 자동 비움',
+  teacher_login: '교사 로그인', teacher_login_fail: '교사 로그인 실패', teacher_logout_all: '모든 기기 로그아웃',
+  password_change: '비밀번호 변경', guest_create: '참관 링크 만들기', guest_view: '참관 링크 접속', guest_pin_fail: '참관 PIN 틀림',
+  backup_download: '전체 백업 받기',
+};
+function logDetail(e) {
+  const parts = [];
+  if (e.assignmentTitle) parts.push(`[${e.assignmentTitle}]`);
+  if (e.files) parts.push(e.files.map((f) => f.name).join(', '));
+  if (e.links) parts.push(e.links.map((l) => `${l.name} (${l.url})`).join(', '));
+  if (e.name) parts.push(e.url ? `${e.name} (${e.url})` : e.name);
+  if (e.count !== undefined) parts.push(`${e.count}개`);
+  if (e.reason) parts.push(e.reason);
+  if (e.detail) parts.push(e.detail);
+  if (e.label) parts.push(e.label);
+  if (e.by && !e.reason) parts.push(e.by === 'student' ? '학생이 함' : '교사가 함');
+  return parts.join(' · ');
+}
+async function filteredLogs(q) {
+  const courseId = String(q.courseId || '');
+  const studentId = String(q.studentId || '');
+  const type = String(q.type || '');
+  const words = String(q.q || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const types = type === 'submit' ? ['upload', 'link'] : type === 'delete' ? ['file_delete', 'clear_submissions', 'student_delete', 'course_clear', 'course_delete', 'assignment_delete', 'trash_purge', 'trash_expire']
+    : type === 'access' ? ['join', 'rejoin', 'key_login', 'join_request', 'join_approve', 'join_reject', 'join_denied', 'pin_fail', 'teacher_login', 'teacher_login_fail', 'teacher_logout_all', 'guest_view', 'guest_pin_fail']
+      : type ? [type] : null;
+  return (await readLogs()).filter((e) => (!courseId || e.courseId === courseId) && (!studentId || e.studentId === studentId)
+    && (!types || types.includes(e.type))
+    && (!words.length || words.every((w) => `${e.studentName || ''} ${e.courseName || ''} ${LOG_LABELS[e.type] || e.type} ${logDetail(e)} ${e.ip || ''}`.toLowerCase().includes(w))))
+    .reverse();
+}
+app.get('/api/master/logs', requireMaster, async (req, res) => {
+  const all = await filteredLogs(req.query);
+  const limit = Math.min(2000, Math.max(1, Number(req.query.limit) || 500));
+  res.json({ total: all.length, logs: all.slice(0, limit).map((e) => ({ ...e, label: LOG_LABELS[e.type] || e.type, detail: logDetail(e) })) });
+});
+app.get('/api/master/logs.csv', requireMaster, async (req, res) => {
+  const all = await filteredLogs(req.query);
+  const rows = [csvRow(['시각', '종류', '과목', '자리', '이름', '내용', 'IP'])]
+    .concat(all.map((e) => csvRow([fmtTime(e.at), LOG_LABELS[e.type] || e.type, e.courseName || '', e.seat ?? '', e.studentName || '', logDetail(e), e.ip || ''])));
+  res.attachment(`활동기록_${stamp()}.csv`).type('text/csv; charset=utf-8').send('\ufeff' + rows.join('\r\n'));
+});
+
+// ---------------------------------------------------------------------------
+// 전체 백업 ZIP (교사 전용): 기록(state.json) + 제출물·자료·메시지·팀 파일 + 휴지통 + 활동 기록 + 날짜별 사본
+// ---------------------------------------------------------------------------
+app.get('/api/master/backup', requireMaster, (req, res) => {
+  flushState();
+  logEvent('backup_download', { ip: req.ip });
+  sendZip(res, `전체백업_${stamp()}.zip`, async (archive) => {
+    archive.file(STATE_FILE, { name: 'backup/state.json' });
+    for (const dir of ['uploads', 'materials', 'messages', 'teams', 'trash', 'backups']) {
+      const abs = path.join(DATA_DIR, dir);
+      if (fs.existsSync(abs)) archive.directory(abs, `backup/${dir}`);
+    }
+    await logQueue;
+    if (fs.existsSync(LOG_FILE)) archive.file(LOG_FILE, { name: 'backup/activity.jsonl' });
+    archive.append('이 ZIP 은 과제 제출 보드의 전체 백업입니다.\r\n서버의 DATA_DIR 폴더에 backup/ 안의 내용을 그대로 넣고 다시 시작하면 이 시점으로 돌아갑니다.\r\n', { name: 'backup/읽어주세요.txt' });
+  });
+});
+app.get('/api/master/backups', requireMaster, async (req, res) => {
+  let list = [];
+  try { list = (await fsp.readdir(BACKUP_DIR)).filter((f) => /^state-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort().reverse(); } catch { /* 없음 */ }
+  res.json({ snapshots: list.map((f) => ({ day: f.slice(6, 16), file: f })) });
+});
+app.get('/api/master/backups/:file', requireMaster, (req, res) => {
+  const f = String(req.params.file);
+  if (!/^state-\d{4}-\d{2}-\d{2}\.json$/.test(f)) return res.status(404).end();
+  const abs = path.join(BACKUP_DIR, f);
+  if (!fs.existsSync(abs)) return res.status(404).send('사본이 없습니다.');
+  res.download(abs, f);
+});
+
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
@@ -2585,6 +3074,8 @@ let markReady;
 const ready = new Promise((resolve) => { markReady = resolve; });
 
 server.listen(PORT, () => {
+  snapshotState();
+  expireTrash().catch(() => {});
   console.log(`\n  ▶ 실시간 과제 제출 보드 실행 중`);
   console.log(`    교사 대시보드 : http://localhost:${PORT}/master`);
   for (const u of lanUrls()) console.log(`    같은 Wi-Fi 접속: ${u}`);

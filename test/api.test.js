@@ -14,9 +14,10 @@ let proc;
 // RFC 6238 시험용 키(ASCII '12345678901234567890')를 Google 화면처럼 소문자·4자씩 띄어 씀
 const OTP_SECRET = 'gezd gnbv gy3t qojq gezd gnbv gy3t qojq';
 
-async function call(method, url, { body, token, student } = {}) {
+async function call(method, url, { body, token, student, pin } = {}) {
   const headers = {};
   if (token) headers['x-master-token'] = token;
+  if (pin) headers['x-guest-pin'] = pin;
   if (student) headers['x-student-token'] = student;
   let payload;
   if (body instanceof FormData) payload = body;
@@ -43,12 +44,12 @@ test('입장 → 업로드 → 교사 조회 → ZIP 다운로드', async () => 
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
   assert.ok(token);
 
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '미디어 실습', maxStudents: 2 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '미디어 실습', maxStudents: 2 } });
   assert.equal(course.maxStudents, 2);
   assert.match(course.code, /^[A-Z0-9]{6}$/);
 
   // 정원 50명 초과 요청은 50으로 제한
-  const big = await call('POST', '/api/master/courses', { token, body: { name: '대형', maxStudents: 999 } });
+  const big = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '대형', maxStudents: 999 } });
   assert.equal(big.data.course.maxStudents, 50);
 
   assert.equal((await call('POST', '/api/join', { body: { code: 'WRONG1', name: 'x', pin: '1234' } })).status, 404);
@@ -105,7 +106,7 @@ test('입장 → 업로드 → 교사 조회 → ZIP 다운로드', async () => 
 
 test('수업 시작/종료: 새 코드 발급, 입장·제출 열고 닫기', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '세션', maxStudents: 5 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '세션', maxStudents: 5 } });
   const a = await call('POST', '/api/join', { body: { code: course.code, name: '학생A', pin: '1234' } });
 
   const ended = await call('POST', `/api/master/courses/${course.id}/end`, { token });
@@ -124,7 +125,7 @@ test('수업 시작/종료: 새 코드 발급, 입장·제출 열고 닫기', as
 
 test('자료 보내기: 전체/선택 대상, 권한, 확인 기록, 회수', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '자료반', maxStudents: 5 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '자료반', maxStudents: 5 } });
   const a = (await call('POST', '/api/join', { body: { code: course.code, name: '가', pin: '1234' } })).data;
   const b = (await call('POST', '/api/join', { body: { code: course.code, name: '나', pin: '1234' } })).data;
 
@@ -175,7 +176,7 @@ test('자료 보내기: 전체/선택 대상, 권한, 확인 기록, 회수', as
 
 test('링크(URL) 보내기: 주소 검사, 확인 기록 후 이동, 회수', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '링크반', maxStudents: 5 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '링크반', maxStudents: 5 } });
   const a = (await call('POST', '/api/join', { body: { code: course.code, name: '가', pin: '1234' } })).data;
   const b = (await call('POST', '/api/join', { body: { code: course.code, name: '나', pin: '1234' } })).data;
 
@@ -225,7 +226,7 @@ test('링크(URL) 보내기: 주소 검사, 확인 기록 후 이동, 회수', a
 
 test('학생 링크 제출: 주소 검사, 교사 조회, 이동, ZIP·CSV, 삭제, 마감', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '링크제출반', maxStudents: 5 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '링크제출반', maxStudents: 5 } });
   const a = (await call('POST', '/api/join', { body: { code: course.code, name: '가', pin: '1234' } })).data;
   const other = (await call('POST', '/api/join', { body: { code: course.code, name: '나', pin: '1234' } })).data;
   const submit = (body, t = a.token) => call('POST', '/api/student/links', { student: t, body });
@@ -343,7 +344,7 @@ test('인증 메일 연결: 키 검사, 코드 추출, 계정별 코드 확인 �
 
 test('수업 시작: 지난 수업 자료는 학생 화면에서 내리고 다시 보내기 가능', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '보관반', maxStudents: 5 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '보관반', maxStudents: 5 } });
   const a = (await call('POST', '/api/join', { body: { code: course.code, name: '가', pin: '1234' } })).data;
   const form = new FormData();
   form.append('files', new Blob(['W1']), '1주차.txt');
@@ -369,8 +370,8 @@ test('수업 시작: 지난 수업 자료는 학생 화면에서 내리고 다�
 
 test('참관(게스트) 링크: 읽기 전용, 과목 범위, 민감 정보 제외, 취소', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const c1 = (await call('POST', '/api/master/courses', { token, body: { name: '참관반', maxStudents: 5 } })).data.course;
-  const c2 = (await call('POST', '/api/master/courses', { token, body: { name: '다른반', maxStudents: 5 } })).data.course;
+  const c1 = (await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '참관반', maxStudents: 5 } })).data.course;
+  const c2 = (await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '다른반', maxStudents: 5 } })).data.course;
   const a = (await call('POST', '/api/join', { body: { code: c1.code, name: '가', pin: '1234' } })).data;
   const b = (await call('POST', '/api/join', { body: { code: c2.code, name: '나', pin: '1234' } })).data;
   const form = new FormData(); form.append('files', new Blob(['HELLO']), 'a.txt');
@@ -382,7 +383,13 @@ test('참관(게스트) 링크: 읽기 전용, 과목 범위, 민감 정보 제�
   assert.match(g.token, /^[0-9a-f]{48}$/);
   assert.ok(g.expiresAt - Date.now() > 1.9 * 3600000);
 
-  const st = await call('GET', '/api/guest/state', { token: g.token });
+  // 참관 PIN 없이는 못 봄
+  assert.match(g.pin, /^\d{4}$/);
+  const noPin = await call('GET', '/api/guest/state', { token: g.token });
+  assert.equal(noPin.status, 401);
+  assert.equal(noPin.data.needPin, true);
+  assert.equal((await call('GET', '/api/guest/state', { token: g.token, pin: g.pin === '0000' ? '1111' : '0000' })).status, 401);
+  const st = await call('GET', '/api/guest/state', { token: g.token, pin: g.pin });
   assert.equal(st.status, 200);
   assert.deepEqual(st.data.courses.map((c) => c.name), ['참관반'], '허락한 과목만');
   assert.deepEqual(st.data.students.map((s) => s.name), ['가']);
@@ -400,7 +407,7 @@ test('참관(게스트) 링크: 읽기 전용, 과목 범위, 민감 정보 제�
 
   // 전체 과목 링크
   const gAll = (await call('POST', '/api/master/guests', { token, body: { label: '교감', hours: 1 } })).data.guest;
-  assert.equal((await call('GET', '/api/guest/state', { token: gAll.token })).data.courses.length >= 2, true);
+  assert.equal((await call('GET', '/api/guest/state', { token: gAll.token, pin: gAll.pin })).data.courses.length >= 2, true);
   assert.equal((await call('GET', '/api/master/state', { token })).data.guests.length >= 2, true);
 
   // 취소하면 즉시 막힘
@@ -412,7 +419,7 @@ test('참관(게스트) 링크: 읽기 전용, 과목 범위, 민감 정보 제�
 
 test('학생 PIN·개인 링크: 재입장 확인, 잠금, 교사 초기화, 링크 다시 만들기', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '핀반', maxStudents: 5 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '핀반', maxStudents: 5 } });
   const join = (name, pin, code = course.code) => call('POST', '/api/join', { body: { code, name, pin } });
   assert.equal((await join('가', '12')).status, 400, 'PIN 형식');
   assert.equal((await join('가', 'abcd')).status, 400);
@@ -462,14 +469,14 @@ test('학생 PIN·개인 링크: 재입장 확인, 잠금, 교사 초기화, 링
 
   // 참관자에게는 개인 링크가 보이지 않음
   const g = (await call('POST', '/api/master/guests', { token, body: { label: '참관', hours: 1 } })).data.guest;
-  st = (await call('GET', '/api/guest/state', { token: g.token })).data.students.find((x) => x.id === a.studentId);
+  st = (await call('GET', '/api/guest/state', { token: g.token, pin: g.pin })).data.students.find((x) => x.id === a.studentId);
   assert.equal(st.key, undefined);
 });
 
 test('과제별 제출·마감: 지각 허용, 마감 후 차단·삭제 금지, 과제 ZIP, 과제 삭제', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '과제반', maxStudents: 5 } });
-  const other = (await call('POST', '/api/master/courses', { token, body: { name: '다른반', maxStudents: 5 } })).data.course;
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '과제반', maxStudents: 5 } });
+  const other = (await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '다른반', maxStudents: 5 } })).data.course;
   const st = (await call('POST', '/api/join', { body: { code: course.code, name: '최학생', pin: '1234' } })).data.token;
   await call('POST', '/api/join', { body: { code: course.code, name: '안낸학생', pin: '1234' } });
 
@@ -540,7 +547,7 @@ test('과제별 제출·마감: 지각 허용, 마감 후 차단·삭제 금지,
 
   // 참관자에게도 과제 목록은 보임
   const g = (await call('POST', '/api/master/guests', { token, body: { label: '참관', courseId: course.id, hours: 2 } })).data.guest;
-  const gs = await call('GET', '/api/guest/state', { token: g.token });
+  const gs = await call('GET', '/api/guest/state', { token: g.token, pin: g.pin });
   assert.deepEqual(gs.data.assignments.map((a) => a.title).sort(), ['닫힌 과제', '지난 과제']);
 
   // 과목을 지우면 과제도 지움
@@ -576,7 +583,7 @@ test('Claude 로그인 메일: 코드 없이 버튼 링크만 와도 코드 확�
 
 test('제출물 비우기: 과목 전체·과제별, 학생 등록·PIN·전용 링크는 유지', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '비우기반', maxStudents: 3 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '비우기반', maxStudents: 3 } });
   const a1 = (await call('POST', `/api/master/courses/${course.id}/assignments`, { token, body: { title: '과제1' } })).data.assignment;
   const j = (await call('POST', '/api/join', { body: { code: course.code, name: '정학생', pin: '1234' } })).data;
   const send = (a, name) => {
@@ -608,7 +615,7 @@ test('제출물 비우기: 과목 전체·과제별, 학생 등록·PIN·전용 
 
 test('학생 링크 여러 개 한 번에 제출: 모두 같은 과제로, 하나라도 잘못되면 전부 거부, 중복 제거', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '링크반', maxStudents: 3 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '링크반', maxStudents: 3 } });
   const a = (await call('POST', `/api/master/courses/${course.id}/assignments`, { token, body: { title: '조사' } })).data.assignment;
   const st = (await call('POST', '/api/join', { body: { code: course.code, name: '링크학생', pin: '1234' } })).data.token;
   const bad = await call('POST', '/api/student/links', { student: st, body: { links: [{ url: 'https://a.com/1' }, { url: 'nope' }], assignmentId: a.id } });
@@ -638,7 +645,7 @@ test('내보내기: ZIP 안 링크모음.xlsx(하이퍼링크·제출 현황), �
   const ExcelJS = require('exceljs');
   const QR = require('qrcode');
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '발표반', maxStudents: 4 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '발표반', maxStudents: 4 } });
   const a = (await call('POST', `/api/master/courses/${course.id}/assignments`, { token, body: { title: '포스터' } })).data.assignment;
   const st = (await call('POST', '/api/join', { body: { code: course.code, name: '발표학생', pin: '1234' } })).data.token;
   await call('POST', '/api/join', { body: { code: course.code, name: '안낸학생', pin: '1234' } });
@@ -680,8 +687,8 @@ test('내보내기: ZIP 안 링크모음.xlsx(하이퍼링크·제출 현황), �
 
 test('메시지: 공지·개인 메시지·학생 문의, 읽음 표시, 과목·학생 범위, 삭제', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '메시지반', maxStudents: 4 } });
-  const other = (await call('POST', '/api/master/courses', { token, body: { name: '다른반2', maxStudents: 4 } })).data.course;
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '메시지반', maxStudents: 4 } });
+  const other = (await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '다른반2', maxStudents: 4 } })).data.course;
   const s1 = (await call('POST', '/api/join', { body: { code: course.code, name: '일번', pin: '1234' } })).data;
   const s2 = (await call('POST', '/api/join', { body: { code: course.code, name: '이번', pin: '1234' } })).data;
   const x = (await call('POST', '/api/join', { body: { code: other.code, name: '남의반', pin: '1234' } })).data;
@@ -727,8 +734,8 @@ test('메시지: 공지·개인 메시지·학생 문의, 읽음 표시, 과목�
 
 test('메시지 파일 첨부: 공지·개인 메시지·학생 문의에 파일, 받는 사람만 열기, HTML 격리, 삭제하면 파일도 삭제', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '첨부반', maxStudents: 4 } });
-  const other = (await call('POST', '/api/master/courses', { token, body: { name: '첨부다른반', maxStudents: 4 } })).data.course;
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '첨부반', maxStudents: 4 } });
+  const other = (await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '첨부다른반', maxStudents: 4 } })).data.course;
   const s1 = (await call('POST', '/api/join', { body: { code: course.code, name: '첨부일', pin: '1234' } })).data;
   const s2 = (await call('POST', '/api/join', { body: { code: course.code, name: '첨부이', pin: '1234' } })).data;
   const x = (await call('POST', '/api/join', { body: { code: other.code, name: '첨부남', pin: '1234' } })).data;
@@ -831,7 +838,7 @@ test('메시지 파일 첨부: 공지·개인 메시지·학생 문의에 파일
 
 test('팀 게시판: 교사 배정(한 팀만), 팀원·교사만 글·댓글·파일·할 일, 팀 과제 제출 공유·ZIP 팀 폴더, 정리', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '공모전반', maxStudents: 6 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '공모전반', maxStudents: 6 } });
   const join = async (name) => (await call('POST', '/api/join', { body: { code: course.code, name, pin: '1234' } })).data;
   const [a1, a2, b1] = [await join('가팀원1'), await join('가팀원2'), await join('나팀원1')];
   const T = (t) => call('GET', '/api/student/team', { student: t.token });
@@ -927,7 +934,7 @@ test('팀 게시판: 교사 배정(한 팀만), 팀원·교사만 글·댓글·�
 
 test('HTML 제출: 토큰 없는 서명 주소로 격리(sandbox) 실행, 위장 파일은 확장자대로, 서명 위조·만료 거부', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: 'HTML반', maxStudents: 3 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: 'HTML반', maxStudents: 3 } });
   const st = (await call('POST', '/api/join', { body: { code: course.code, name: '웹학생', pin: '1234' } })).data.token;
   const form = new FormData();
   form.append('files', new Blob(['<script>alert(localStorage.lb_master)</script><h1>게임</h1>'], { type: 'text/html' }), 'game.html');
@@ -964,7 +971,7 @@ test('HTML 제출: 토큰 없는 서명 주소로 격리(sandbox) 실행, 위장
 
 test('공용 PC 모드: 과목 설정이 입장 확인·입장·개인 링크 응답에 전달됨', async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: 'PC실', maxStudents: 3 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: 'PC실', maxStudents: 3 } });
   assert.equal(course.sharedPc, false);
   const r = await call('PATCH', `/api/master/courses/${course.id}`, { token, body: { sharedPc: true } });
   assert.equal(r.data.course.sharedPc, true);
@@ -1009,6 +1016,165 @@ test('Google OTP: 설정한 계정의 코드 확인 링크·통합 링크에만 
   assert.deepEqual(st.googleOtp, { configured: true, account: 'flow@example.com', error: null });
   assert.ok(!JSON.stringify(st).toLowerCase().includes('gezd'), '교사 화면 데이터에도 비밀 키 없음');
 });
+
+test('보안: 검색엔진·AI 수집기 차단, robots.txt, noindex', async () => {
+  const bot = await fetch(`${BASE}/master`, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' } });
+  assert.equal(bot.status, 403);
+  const fb = await fetch(`${BASE}/student?code=ABC`, { headers: { 'User-Agent': 'facebookexternalhit/1.1' } });
+  assert.equal(fb.status, 403);
+  const gpt = await fetch(`${BASE}/api/public/config`, { headers: { 'User-Agent': 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.1; +https://openai.com/gptbot)' } });
+  assert.equal(gpt.status, 403);
+  const robots = await fetch(`${BASE}/robots.txt`, { headers: { 'User-Agent': 'Googlebot/2.1' } });
+  assert.equal(robots.status, 200);
+  assert.match(await robots.text(), /Disallow: \//);
+  const human = await fetch(`${BASE}/master`);
+  assert.equal(human.status, 200);
+  assert.match(human.headers.get('x-robots-tag'), /noindex/);
+  assert.match(await human.text(), /name="robots" content="noindex/);
+});
+
+test('입장 방식: 승인 후 입장 · 명단 입장 · 이름 변경 제한', async () => {
+  const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
+  // 새 과목은 기본으로 승인 후 입장
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '승인반', maxStudents: 5 } });
+  assert.equal(course.joinMode, 'approve');
+  assert.equal((await call('POST', '/api/join/check', { body: { code: course.code } })).data.joinMode, 'approve');
+
+  const req1 = await call('POST', '/api/join', { body: { code: course.code, name: '이가윤', pin: '1234' } });
+  assert.equal(req1.status, 202);
+  assert.equal(req1.data.pending, true);
+  assert.equal((await call('POST', '/api/join/status', { body: { requestToken: req1.data.requestToken } })).data.status, 'pending');
+  // 아직 학생이 아님
+  let ms = (await call('GET', '/api/master/state', { token })).data;
+  assert.ok(!ms.students.some((s) => s.courseId === course.id));
+  const pend = ms.joinRequests.filter((r) => r.courseId === course.id);
+  assert.deepEqual(pend.map((r) => r.name), ['이가윤']);
+  assert.equal(pend[0].pinHash, undefined, 'PIN 해시는 보내지 않음');
+  // 승인 → 학생 화면이 토큰을 받음
+  assert.equal((await call('POST', `/api/master/join-requests/${pend[0].id}/approve`, { token })).status, 200);
+  const ok = await call('POST', '/api/join/status', { body: { requestToken: req1.data.requestToken } });
+  assert.equal(ok.data.status, 'approved');
+  const me = await call('GET', '/api/student/me', { student: ok.data.token });
+  assert.equal(me.data.student.name, '이가윤');
+  assert.equal(me.data.course.roster, undefined, '학생에게 명단을 보내지 않음');
+  // 승인된 학생은 같은 이름·PIN 으로 바로 재입장 (승인 다시 필요 없음)
+  assert.equal((await call('POST', '/api/join', { body: { code: course.code, name: '이가윤', pin: '1234' } })).status, 200);
+  // 거절
+  const req2 = await call('POST', '/api/join', { body: { code: course.code, name: '모르는사람', pin: '0000' } });
+  const r2 = (await call('GET', '/api/master/state', { token })).data.joinRequests.find((r) => r.name === '모르는사람');
+  assert.equal((await call('POST', `/api/master/join-requests/${r2.id}/reject`, { token })).status, 200);
+  assert.equal((await call('POST', '/api/join/status', { body: { requestToken: req2.data.requestToken } })).data.status, 'rejected');
+  // 모두 승인
+  await call('POST', '/api/join', { body: { code: course.code, name: '가', pin: '1111' } });
+  await call('POST', '/api/join', { body: { code: course.code, name: '나', pin: '2222' } });
+  const all = await call('POST', `/api/master/courses/${course.id}/join-requests/approve-all`, { token });
+  assert.equal(all.data.approved, 2);
+
+  // 명단 입장: 명단에 없으면 거부, 띄어쓰기는 무시
+  assert.equal((await call('PATCH', `/api/master/courses/${course.id}`, { token, body: { joinMode: 'roster', roster: '' } })).status, 400);
+  const p = await call('PATCH', `/api/master/courses/${course.id}`, { token, body: { joinMode: 'roster', roster: '홍 길동\n김철수, 김철수' } });
+  assert.equal(p.status, 200);
+  assert.deepEqual(p.data.course.roster, ['홍 길동', '김철수']);
+  assert.equal((await call('POST', '/api/join', { body: { code: course.code, name: '침입자', pin: '1234' } })).status, 403);
+  const hong = await call('POST', '/api/join', { body: { code: course.code, name: '홍길동', pin: '1234' } });
+  assert.equal(hong.status, 200);
+  // 명단 과목에서는 명단에 없는 이름으로 못 바꿈
+  assert.equal((await call('PATCH', '/api/student/name', { student: hong.data.token, body: { name: '다른이름' } })).status, 403);
+  assert.equal((await call('PATCH', '/api/student/name', { student: hong.data.token, body: { name: '김철수' } })).status, 200);
+
+  // 활동 기록에 입장 요청·승인·거절·거부가 남음
+  const logs = (await call('GET', `/api/master/logs?courseId=${course.id}&type=access`, { token })).data.logs;
+  const types = new Set(logs.map((e) => e.type));
+  for (const t of ['join_request', 'join_approve', 'join_reject', 'join_denied', 'rejoin']) assert.ok(types.has(t), t);
+  assert.equal((await call('GET', '/api/master/logs')).status, 401);
+});
+
+test('휴지통·활동 기록: 제출물 비우기 후 되살리기, 7일 보관 표시, 기록 검색·CSV', async () => {
+  const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '휴지통반', maxStudents: 5 } });
+  const a = (await call('POST', `/api/master/courses/${course.id}/assignments`, { token, body: { title: '중간과제' } })).data.assignment;
+  const st = (await call('POST', '/api/join', { body: { code: course.code, name: '이가윤', pin: '1234' } })).data;
+  const form = new FormData(); form.append('files', new Blob(['MIDTERM']), '중간보고서.txt');
+  const up = await call('POST', `/api/student/upload?a=${a.id}`, { student: st.token, body: form });
+  assert.equal(up.status, 200);
+
+  // 과제 제출물 비우기 → 학생 목록에서는 사라지고 휴지통에 들어감
+  assert.equal((await call('POST', `/api/master/assignments/${a.id}/clear-submissions`, { token })).data.removed, 1);
+  assert.equal((await call('GET', '/api/student/me', { student: st.token })).data.student.files.length, 0);
+  const trash = (await call('GET', '/api/master/trash', { token })).data;
+  const item = trash.items.find((x) => x.name === '중간보고서.txt');
+  assert.ok(item);
+  assert.equal(trash.days, 7);
+  assert.equal(item.studentName, '이가윤');
+  assert.equal(item.assignmentTitle, '중간과제');
+  assert.ok(item.canRestore && item.hasFile);
+  assert.ok(Math.abs(item.expiresAt - item.deletedAt - 7 * 86400000) < 1000);
+  // 내려받기 (교사만)
+  assert.equal((await call('GET', `/trash/${item.id}?t=${token}`)).data.toString(), 'MIDTERM');
+  assert.equal((await call('GET', `/trash/${item.id}?t=${st.token}`)).status, 401);
+  const tz = await call('GET', `/api/master/trash/zip?t=${token}`);
+  assert.equal(tz.status, 200);
+  assert.ok(tz.data.includes(Buffer.from('목록.csv')));
+  // 되살리기 → 다시 그 과제 제출물로
+  assert.equal((await call('POST', `/api/master/trash/${item.id}/restore`, { token })).status, 200);
+  const back = (await call('GET', '/api/student/me', { student: st.token })).data.student.files;
+  assert.equal(back.length, 1);
+  assert.equal(back[0].assignmentId, a.id);
+  assert.equal((await call('GET', `/files/${back[0].id}?t=${st.token}`)).data.toString(), 'MIDTERM');
+  assert.ok(!(await call('GET', '/api/master/trash', { token })).data.items.some((x) => x.id === item.id));
+
+  // 과제를 지워도 어느 과제였는지 남음
+  assert.equal((await call('DELETE', `/api/master/assignments/${a.id}`, { token })).status, 200);
+  const other = (await call('GET', '/api/student/me', { student: st.token })).data.student.files[0];
+  assert.equal(other.assignmentId, null);
+  assert.equal(other.fromAssignment, '중간과제');
+  const zip = await call('GET', `/api/master/courses/${course.id}/zip?t=${token}`);
+  assert.ok(zip.data.includes(Buffer.from('삭제된 과제_중간과제')));
+
+  // 학생을 지워도 파일은 휴지통에서 내려받을 수 있음 (되살리기는 불가)
+  await call('DELETE', `/api/master/students/${st.studentId}`, { token });
+  const gone = (await call('GET', '/api/master/trash', { token })).data.items.find((x) => x.studentId === st.studentId);
+  assert.ok(gone && !gone.canRestore && gone.hasFile);
+  assert.equal((await call('POST', `/api/master/trash/${gone.id}/restore`, { token })).status, 409);
+  assert.equal((await call('GET', `/trash/${gone.id}?t=${token}`)).data.toString(), 'MIDTERM');
+  // 영구 삭제
+  assert.equal((await call('DELETE', `/api/master/trash/${gone.id}`, { token })).status, 200);
+  assert.equal((await call('GET', `/trash/${gone.id}?t=${token}`)).status, 404);
+
+  // 활동 기록: 학생이 지워진 뒤에도 '이가윤이 중간과제에 냈는지' 확인 가능
+  const logs = (await call('GET', '/api/master/logs?q=이가윤 중간과제&type=submit', { token })).data.logs;
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].type, 'upload');
+  assert.equal(logs[0].assignmentTitle, '중간과제');
+  assert.deepEqual(logs[0].files.map((f) => f.name), ['중간보고서.txt']);
+  const del = (await call('GET', `/api/master/logs?courseId=${course.id}&type=delete`, { token })).data.logs.map((e) => e.type);
+  for (const t of ['clear_submissions', 'file_delete', 'assignment_delete', 'student_delete', 'trash_purge']) assert.ok(del.includes(t), t);
+  const csv = await call('GET', `/api/master/logs.csv?t=${token}&courseId=${course.id}`);
+  assert.match(csv.data.toString(), /파일 제출.*이가윤.*중간과제/);
+  // 교사 로그인도 기록 (IP 포함)
+  const login = (await call('GET', '/api/master/logs?type=teacher_login', { token })).data.logs[0];
+  assert.ok(login.ip);
+
+  // 전체 백업 ZIP
+  const bk = await call('GET', `/api/master/backup?t=${token}`);
+  assert.equal(bk.status, 200);
+  assert.ok(bk.data.includes(Buffer.from('backup/state.json')));
+  assert.ok((await call('GET', '/api/master/backups', { token })).data.snapshots.length >= 1);
+});
+
+test('교사: 모든 기기 로그아웃, 비밀번호를 바꾸면 다른 기기 로그아웃', async () => {
+  const t1 = (await call('POST', '/api/master/login', { body: { password: 'test-pw' } })).data.token;
+  const t2 = (await call('POST', '/api/master/login', { body: { password: 'test-pw' } })).data.token;
+  assert.equal((await call('POST', '/api/master/logout-all', { token: t1 })).status, 200);
+  assert.equal((await call('GET', '/api/master/state', { token: t1 })).status, 401);
+  assert.equal((await call('GET', '/api/master/state', { token: t2 })).status, 401);
+  const t3 = (await call('POST', '/api/master/login', { body: { password: 'test-pw' } })).data.token;
+  const t4 = (await call('POST', '/api/master/login', { body: { password: 'test-pw' } })).data.token;
+  assert.equal((await call('POST', '/api/master/password', { token: t3, body: { password: 'test-pw' } })).status, 200);
+  assert.equal((await call('GET', '/api/master/state', { token: t3 })).status, 200);
+  assert.equal((await call('GET', '/api/master/state', { token: t4 })).status, 401);
+});
+
 
 test('로그인 실패가 반복되면 차단', async () => {
   let last;
