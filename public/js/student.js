@@ -84,6 +84,8 @@ async function showJoin() {
   $('#nameInput').focus();
   $('#nameForm').addEventListener('submit', (e) => { e.preventDefault(); join(); });
   $('#pinInput').addEventListener('input', (e) => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, 4); });
+  const w = session.get('lb_join_wait');
+  if (w?.requestToken && (!code || w.code === code)) waitApproval(w);
 }
 
 // 선생님이 공용 PC 모드로 정한 과목: 체크를 켜고 바꿀 수 없게
@@ -130,18 +132,68 @@ async function join() {
   $('#joinBtn').disabled = true;
   try {
     const r = await api('/api/join', { method: 'POST', body: { code, name, pin } });
-    remember(code, r.token, r.sharedPc || $('#sharedInput').checked);
-    me = await api('/api/student/me', { headers: authHeaders() });
-    history.replaceState(null, '', `/student?code=${code}`);
-    $('#joinView').classList.add('hidden');
-    if (!r.reclaimed || sharedPc) linkPref().set('lb_link_hidden', false); // 처음 입장(공용 PC 는 매번)하면 개인 링크 안내를 보여 줌
-    enterMain();
-    if (r.reclaimed) toast('다시 입장했습니다. 다른 기기에서 열려 있던 화면은 로그아웃됩니다.');
+    if (r.pending) return waitApproval({ code, requestToken: r.requestToken, name, shared: r.sharedPc || $('#sharedInput').checked });
+    await finishJoin(r, r.sharedPc || $('#sharedInput').checked);
   } catch (e) {
     $('#joinErr').textContent = e.message;
   } finally {
     $('#joinBtn').disabled = false;
   }
+}
+async function finishJoin(r, shared) {
+  remember(code, r.token, shared);
+  me = await api('/api/student/me', { headers: authHeaders() });
+  history.replaceState(null, '', `/student?code=${code}`);
+  $('#joinView').classList.add('hidden');
+  if (!r.reclaimed || sharedPc) linkPref().set('lb_link_hidden', false); // 처음 입장(공용 PC 는 매번)하면 개인 링크 안내를 보여 줌
+  enterMain();
+  if (r.reclaimed) toast('다시 입장했습니다. 다른 기기에서 열려 있던 화면은 로그아웃됩니다.');
+}
+
+// 선생님 승인을 기다리는 과목: 몇 초마다 물어보고, 승인되면 바로 입장 (새로 고쳐도 이 탭에서는 계속 기다림)
+let waitTimer = null;
+function waitApproval(w) {
+  session.set('lb_join_wait', w);
+  $('#nameForm').classList.add('hidden');
+  let card = $('#waitCard');
+  if (!card) {
+    card = h('div', { class: 'card auth-card', id: 'waitCard' });
+    $('#joinView').append(card);
+  }
+  card.replaceChildren(
+    h('div', { class: 'brand-mark wait-mark' }, '⏳'),
+    h('h1', {}, '선생님 승인을 기다리는 중'),
+    h('p', { class: 'sub' }, h('b', {}, w.name), ' 이름으로 입장을 요청했습니다. 선생님이 승인하면 자동으로 들어갑니다. 이 화면을 닫지 말고 기다려 주세요.'),
+    h('div', { class: 'error-text', id: 'waitErr' }),
+    h('button', { class: 'btn ghost block', type: 'button', onclick: cancelWait }, '요청 취소하고 다시 입력'));
+  clearInterval(waitTimer);
+  const check = async () => {
+    try {
+      const r = await api('/api/join/status', { method: 'POST', body: { requestToken: w.requestToken } });
+      if (r.status === 'pending') return;
+      clearInterval(waitTimer);
+      session.set('lb_join_wait', null);
+      if (r.status === 'rejected') {
+        cancelWait();
+        $('#joinErr').textContent = '선생님이 입장을 거절했습니다. 이름을 확인하고 선생님께 말씀해 주세요.';
+        return;
+      }
+      code = w.code;
+      card.remove();
+      await finishJoin(r, r.sharedPc || w.shared);
+    } catch (e) {
+      if (e.status === 404) { clearInterval(waitTimer); session.set('lb_join_wait', null); cancelWait(); $('#joinErr').textContent = e.message; return; }
+      $('#waitErr').textContent = '연결이 잠시 끊겼습니다. 계속 기다리는 중…';
+    }
+  };
+  waitTimer = setInterval(check, 3000);
+  check();
+}
+function cancelWait() {
+  clearInterval(waitTimer);
+  session.set('lb_join_wait', null);
+  $('#waitCard')?.remove();
+  $('#nameForm').classList.remove('hidden');
 }
 
 // ------------------------------------------------------------ 메인 화면

@@ -30,7 +30,11 @@ let detailFileId = null;
 let assignFilter = ''; // 과제별 보기: '' 전체 / 과제 id / '_none' 기타
 let editingAssign = null; // 편집 중인 과제 id
 
-const H = () => ({ 'x-master-token': token });
+// 참관 PIN: 링크와 따로 받은 숫자 4자리 (이 탭에서만 기억)
+const GUEST_PIN_KEY = `lb_gpin_${GUEST}`;
+let guestPin = null;
+try { guestPin = GUEST ? sessionStorage.getItem(GUEST_PIN_KEY) : null; } catch { /* 무시 */ }
+const H = () => ({ 'x-master-token': token, ...(GUEST && guestPin ? { 'x-guest-pin': guestPin } : {}) });
 const fileUrl = (f, dl) => `/files/${f.id}?t=${encodeURIComponent(token)}${dl ? '&download=1' : ''}`;
 const course = () => S?.courses.find((c) => c.id === courseId);
 const byRecent = (a, b) => b.uploadedAt - a.uploadedAt;
@@ -51,7 +55,15 @@ init();
 async function init() {
   api('/api/public/config').then((c) => { $('#loginSite').textContent = c.siteTitle; }).catch(() => {});
   if (GUEST) {
-    try { await loadState(); return showDash(); } catch (e) { return guestExpired(e.message); }
+    for (;;) {
+      try { await loadState(); return showDash(); } catch (e) {
+        if (!e.data?.needPin) return guestExpired(e.message);
+        const pin = await promptDialog(`👀 참관 PIN\n\n${guestPin ? '❌ PIN 이 맞지 않습니다. ' : ''}링크를 보내 준 선생님께 받은 숫자 4자리를 입력하세요.`, '', { type: 'password', ok: '확인' });
+        if (pin == null) return guestExpired('참관 PIN 을 입력해야 볼 수 있습니다.');
+        guestPin = pin.trim();
+        try { sessionStorage.setItem(GUEST_PIN_KEY, guestPin); } catch { /* 무시 */ }
+      }
+    }
   }
   if (token) {
     try { await loadState(); return showDash(); } catch { token = null; store.set('lb_master', null); }
@@ -116,7 +128,7 @@ function showDash() {
 }
 
 function connectSocket() {
-  socket = io({ auth: { role: GUEST ? 'guest' : 'master', token } });
+  socket = io({ auth: { role: GUEST ? 'guest' : 'master', token, pin: guestPin } });
   socket.on('connect_error', async () => {
     // 서버 재시작 등으로 로그인 토큰이 사라진 경우 / 참관 링크가 만료·취소된 경우
     try { await api(GUEST ? '/api/guest/state' : '/api/master/state', { headers: H() }); } catch (e) {
@@ -214,6 +226,17 @@ function connectSocket() {
     if (!$('#anModal').classList.contains('hidden')) renderAnalysis();
   });
   socket.on('guests:update', (list) => { S.guests = list; renderGuests(); });
+  socket.on('join:request', (r) => {
+    S.joinRequests = (S.joinRequests || []).filter((x) => x.id !== r.id && !(x.courseId === r.courseId && x.name === r.name));
+    S.joinRequests.push(r);
+    renderJoinReqs();
+    const cname = S.courses.find((c) => c.id === r.courseId)?.name || '';
+    toast(`🙋 ${r.name} 학생이 ${cname ? `'${cname}'에 ` : ''}입장을 요청했습니다.`, 'ok', 4000);
+  });
+  socket.on('join:resolve', ({ id }) => {
+    S.joinRequests = (S.joinRequests || []).filter((x) => x.id !== id);
+    renderJoinReqs();
+  });
   socket.on('inbox:remove', ({ ids }) => { S.inbox = S.inbox.filter((m) => !ids.includes(m.id)); renderInbox(); });
   socket.on('inbox:imap', (st) => { S.inboxImap = st; renderInbox(); });
   socket.on('inbox:config', ({ inboxKey }) => { if (inboxKey) S.inboxKey = inboxKey; renderInbox(); });
@@ -259,6 +282,7 @@ function renderAll() {
   renderCourseBar();
   renderGrid();
   renderInbox();
+  renderJoinReqs();
 }
 function renderSiteTitle() {
   $('#siteTitle').textContent = S.siteTitle;
@@ -796,7 +820,7 @@ $('#dLinkRegen').addEventListener('click', async () => {
 $('#dKick').addEventListener('click', async () => {
   const s = students.get(detailId);
   if (!s) return;
-  if (!(await confirmDialog(`${s.seat}번 ${s.name} 학생을 삭제할까요?\n제출한 파일도 모두 삭제되고, 학생은 다시 입장해야 합니다.`, { ok: '학생 삭제', danger: true }))) return;
+  if (!(await confirmDialog(`${s.seat}번 ${s.name} 학생을 삭제할까요?\n학생은 다시 입장해야 합니다. 제출한 파일은 휴지통에 7일 동안 보관되어 내려받을 수 있습니다.`, { ok: '학생 삭제', danger: true }))) return;
   try {
     await api(`/api/master/students/${s.id}`, { method: 'DELETE', headers: H() });
     closeDetail();
@@ -860,7 +884,7 @@ $('#joinInfoBtn').addEventListener('click', openJoin);
 $('#codeChip').addEventListener('click', openJoin);
 $('#joinClose').addEventListener('click', () => closeModal('#joinModal'));
 function closeModal(sel) { $(sel).classList.add('hidden'); }
-for (const id of ['#joinModal', '#settingsModal', '#materialsModal', '#matPvModal', '#inboxModal', '#assignModal', '#anModal', '#msgModal', '#teamModal']) {
+for (const id of ['#joinModal', '#settingsModal', '#materialsModal', '#matPvModal', '#inboxModal', '#assignModal', '#anModal', '#msgModal', '#teamModal', '#secModal']) {
   $(id).addEventListener('click', (e) => { if (e.target.id === id.slice(1) || e.target.closest('[data-close]')) closeModal(id); });
 }
 
@@ -1572,6 +1596,9 @@ function openSettings() {
     $('#sMaxVal').textContent = c.maxStudents;
     $('#sOpen').checked = c.open;
     $('#sShared').checked = !!c.sharedPc;
+    $('#sJoinMode').value = c.joinMode || 'open';
+    $('#sRoster').value = (c.roster || []).join('\n');
+    renderJoinHelp();
   }
   $('#sSite').value = S.siteTitle;
   const sel = $('#sBase');
@@ -1603,7 +1630,10 @@ $('#sSave').addEventListener('click', async () => {
   try {
     await api(`/api/master/courses/${c.id}`, {
       method: 'PATCH', headers: H(),
-      body: { name: $('#sName').value, maxStudents: Number($('#sMax').value), open: $('#sOpen').checked, sharedPc: $('#sShared').checked },
+      body: {
+        name: $('#sName').value, maxStudents: Number($('#sMax').value), open: $('#sOpen').checked, sharedPc: $('#sShared').checked,
+        joinMode: $('#sJoinMode').value, roster: $('#sRoster').value,
+      },
     });
     toast('과목 설정을 저장했습니다.', 'ok');
   } catch (e) { toast(e.message, 'error', 4000); }
@@ -1615,10 +1645,10 @@ $('#sRegen').addEventListener('click', async () => {
 // 제출물 비우기 (전체 또는 과제 하나): 학생 등록은 유지
 async function clearFiles(url, what, count) {
   if (!count) return toast(`${what}에 지울 제출물이 없습니다.`);
-  if (!(await confirmDialog(`${what}의 제출물 ${count}개를 모두 지울까요?\n\n• 학생 등록·PIN·전용 링크·과제 목록은 그대로 남습니다\n• 지운 파일은 되돌릴 수 없으니 먼저 🗜️ ZIP 으로 받아 두세요`, { ok: '제출물 비우기', danger: true }))) return false;
+  if (!(await confirmDialog(`${what}의 제출물 ${count}개를 모두 지울까요?\n\n• 학생 등록·PIN·전용 링크·과제 목록은 그대로 남습니다\n• 지운 파일은 🛡️ 기록·휴지통 → 휴지통에 7일 동안 보관되어 되살릴 수 있고, 그 뒤 자동으로 완전히 지워집니다`, { ok: '제출물 비우기', danger: true }))) return false;
   try {
     const r = await api(url, { method: 'POST', headers: H() });
-    toast(`제출물 ${r.removed}개를 지웠습니다.`, 'ok');
+    toast(`제출물 ${r.removed}개를 휴지통으로 옮겼습니다. (7일 보관)`, 'ok', 4000);
     return true;
   } catch (e) { toast(e.message, 'error'); return false; }
 }
@@ -1629,12 +1659,12 @@ $('#sClearFiles').addEventListener('click', async () => {
 });
 $('#sClear').addEventListener('click', async () => {
   const c = course();
-  if (!(await confirmDialog(`'${c.name}' 과목을 초기화할까요?\n등록된 학생과 제출 파일이 모두 삭제됩니다.\n(먼저 전체 ZIP 으로 백업하세요)`, { ok: '초기화', danger: true }))) return;
+  if (!(await confirmDialog(`'${c.name}' 과목을 초기화할까요?\n등록된 학생이 모두 삭제됩니다.\n제출 파일은 휴지통에 7일 동안 보관되어 내려받을 수 있습니다. (학생이 지워져 되살리기는 안 됨)`, { ok: '초기화', danger: true }))) return;
   try { await api(`/api/master/courses/${c.id}/clear`, { method: 'POST', headers: H() }); closeModal('#settingsModal'); toast('초기화했습니다.'); } catch (e) { toast(e.message, 'error'); }
 });
 $('#sDelete').addEventListener('click', async () => {
   const c = course();
-  if (!(await confirmDialog(`'${c.name}' 과목을 삭제할까요?\n학생과 제출 파일이 모두 삭제되며 되돌릴 수 없습니다.`, { ok: '과목 삭제', danger: true }))) return;
+  if (!(await confirmDialog(`'${c.name}' 과목을 삭제할까요?\n학생·과제·자료·메시지가 모두 삭제되며 되돌릴 수 없습니다.\n제출 파일만 휴지통에 7일 동안 보관되어 내려받을 수 있습니다.`, { ok: '과목 삭제', danger: true }))) return;
   try { await api(`/api/master/courses/${c.id}`, { method: 'DELETE', headers: H() }); closeModal('#settingsModal'); toast('삭제했습니다.'); } catch (e) { toast(e.message, 'error'); }
 });
 $('#sSiteSave').addEventListener('click', async () => {
@@ -2030,8 +2060,10 @@ function renderGuests() {
     return h('div', { class: 'guest-item' },
       h('div', { class: 'guest-info' },
         h('div', { class: 'guest-name' }, g.label),
-        h('div', { class: 'muted small' }, `${cname} · ${until}까지`)),
-      h('button', { class: 'btn sm primary', onclick: () => copyText(guestLink(g), '참관 링크를 복사했습니다. 메신저로 보내 주세요.') }, '링크 복사'),
+        h('div', { class: 'muted small' }, `${cname} · ${until}까지${g.lastViewAt ? ` · 마지막 접속 ${clock(g.lastViewAt)}` : ''}`),
+        g.pin ? h('div', { class: 'small' }, '참관 PIN ', h('b', { class: 'guest-pin' }, g.pin), h('span', { class: 'muted' }, ' — 링크와 따로 알려 주세요'))
+          : h('div', { class: 'small error-text' }, '⚠️ PIN 없는 예전 링크 — 링크만 있으면 누구나 볼 수 있습니다. 취소하고 새로 만드세요.')),
+      h('button', { class: 'btn sm primary', onclick: () => copyText(guestLink(g), '참관 링크를 복사했습니다. 참관 PIN 은 전화·문자 등 다른 방법으로 따로 알려 주세요.') }, '링크 복사'),
       h('button', { class: 'btn sm ghost', onclick: () => cancelGuest(g) }, '취소'));
   }) : [h('p', { class: 'muted small' }, '만든 참관 링크가 없습니다.')]));
 }
@@ -2048,7 +2080,7 @@ $('#gCreate').addEventListener('click', async () => {
     $('#gLabel').value = '';
     if (!S.guests.some((x) => x.id === r.guest.id)) S.guests.push(r.guest);
     renderGuests();
-    copyText(guestLink(r.guest), '참관 링크를 만들고 복사했습니다. 메신저로 보내 주세요.');
+    copyText(guestLink(r.guest), `참관 링크를 복사했습니다. 참관 PIN ${r.guest.pin} 은 링크와 따로 알려 주세요.`);
   } catch (e) { toast(e.message, 'error'); }
 });
 
@@ -2135,3 +2167,158 @@ $('#mboxPrint').addEventListener('click', () => {
     <div class="c"><div class="n">🔑 ${escHtml(b.label)}</div><img src="/api/qr?text=${encodeURIComponent(codeLink(b))}"><div class="a">${escHtml(b.address)}</div>
     <div class="t">휴대폰으로 찍어 즐겨찾기 · 다른 사람에게 보여 주지 마세요</div></div>`).join('')}</div>`);
 });
+
+// ------------------------------------------------------------ 입장 승인 (교사가 승인해야 입장하는 과목)
+const courseReqs = () => (S?.joinRequests || []).filter((r) => r.courseId === courseId).sort((a, b) => a.at - b.at);
+function renderJoinReqs() {
+  const bar = $('#joinReqBar');
+  if (!bar || GUEST || !S) return;
+  const list = courseReqs();
+  bar.classList.toggle('hidden', !list.length);
+  if (!list.length) return bar.replaceChildren();
+  bar.replaceChildren(
+    h('strong', {}, `🙋 입장 승인 대기 ${list.length}명`),
+    h('span', { class: 'muted small' }, '아는 학생인지 확인하고 승인하세요'),
+    ...list.map((r) => h('span', { class: 'jr-chip', title: `${clock(r.at)} 요청${r.ip ? ` · ${r.ip}` : ''}` },
+      h('b', {}, r.name),
+      h('span', { class: 'muted small' }, timeAgo(r.at)),
+      h('button', { class: 'btn sm primary', onclick: () => resolveReq(r, 'approve') }, '승인'),
+      h('button', { class: 'btn sm ghost', onclick: () => resolveReq(r, 'reject') }, '거절'))),
+    list.length > 1 ? h('button', { class: 'btn sm primary', onclick: approveAll }, `✔ 모두 승인 (${list.length}명)`) : '');
+}
+async function resolveReq(r, act) {
+  try {
+    await api(`/api/master/join-requests/${r.id}/${act}`, { method: 'POST', headers: H() });
+    S.joinRequests = S.joinRequests.filter((x) => x.id !== r.id);
+    renderJoinReqs();
+    toast(act === 'approve' ? `${r.name} 학생을 들여보냈습니다.` : `${r.name} 학생의 입장을 거절했습니다.`, act === 'approve' ? 'ok' : 'info');
+  } catch (e) { toast(e.message, 'error', 5000); }
+}
+async function approveAll() {
+  const list = courseReqs();
+  if (!(await confirmDialog(`승인 대기 중인 ${list.length}명을 모두 들여보낼까요?\n\n${list.map((r) => `• ${r.name}`).join('\n')}`, { ok: '모두 승인' }))) return;
+  try {
+    const r = await api(`/api/master/courses/${courseId}/join-requests/approve-all`, { method: 'POST', headers: H() });
+    S.joinRequests = S.joinRequests.filter((x) => x.courseId !== courseId);
+    renderJoinReqs();
+    toast(`${r.approved}명을 들여보냈습니다.${r.errors.length ? `\n${r.errors.join('\n')}` : ''}`, r.errors.length ? 'error' : 'ok', r.errors.length ? 6000 : 3000);
+  } catch (e) { toast(e.message, 'error'); }
+}
+const JOIN_HELP = {
+  approve: '학생이 이름·PIN 을 넣으면 대시보드 위에 🙋 승인 대기로 뜹니다. 선생님이 승인해야 들어올 수 있습니다. 한 번 승인된 학생은 같은 이름·PIN 으로 바로 다시 들어옵니다.',
+  roster: '아래 명단에 있는 이름으로만 들어올 수 있습니다 (처음 들어올 때 PIN 을 정함). 명단에 없는 이름은 거부되고 기록에 남습니다.',
+  open: '⚠️ 입장 코드나 QR 이 퍼지면 모르는 사람도 들어와 공지·자료를 볼 수 있습니다. 수업 시간에만 열어 두고 끝나면 ⏹ 수업 종료를 누르세요.',
+};
+function renderJoinHelp() {
+  const m = $('#sJoinMode').value;
+  $('#sJoinHelp').textContent = JOIN_HELP[m] || '';
+  $('#sJoinHelp').classList.toggle('error-text', m === 'open');
+  $('#sRosterField').classList.toggle('hidden', m !== 'roster');
+}
+$('#sJoinMode').addEventListener('change', renderJoinHelp);
+
+$('#sLogoutAll').addEventListener('click', async () => {
+  if (!(await confirmDialog('모든 기기에서 교사 로그아웃할까요?\n\n다른 컴퓨터·휴대폰은 물론 지금 이 기기도 다시 로그인해야 합니다.\n비밀번호가 새어 나갔을 수 있다면 먼저 비밀번호를 바꾸세요.', { ok: '모두 로그아웃', danger: true }))) return;
+  try { await api('/api/master/logout-all', { method: 'POST', headers: H() }); } catch { /* 이미 끊김 */ }
+  store.set('lb_master', null);
+  location.reload();
+});
+
+// ------------------------------------------------------------ 🛡️ 기록 · 휴지통 · 백업
+let secTab = 'log';
+let lgTimer = null;
+const fmtFull = (t) => new Date(t).toLocaleString('ko-KR', { year: '2-digit', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const LOG_ICON = {
+  upload: '📤', link: '🔗', file_delete: '🗑️', clear_submissions: '🧺', student_delete: '🚪', course_clear: '🧹', course_delete: '❌',
+  assignment_create: '📝', assignment_delete: '📝', trash_restore: '♻️', trash_purge: '🔥', trash_expire: '⌛',
+  join: '🙋', rejoin: '🔑', key_login: '🔗', join_request: '🙋', join_approve: '✅', join_reject: '⛔', join_denied: '⛔', pin_fail: '⚠️', rename: '✏️',
+  teacher_login: '👩‍🏫', teacher_login_fail: '🚨', teacher_logout_all: '⎋', password_change: '🔐',
+  guest_create: '👀', guest_view: '👀', guest_pin_fail: '🚨', backup_download: '💾',
+};
+const WARN_LOG = new Set(['teacher_login_fail', 'guest_pin_fail', 'join_denied', 'pin_fail', 'file_delete', 'clear_submissions', 'student_delete', 'course_clear', 'course_delete', 'trash_purge']);
+function openSec(tab = secTab) {
+  const sel = $('#lgCourse');
+  sel.replaceChildren(h('option', { value: '' }, '모든 과목'), ...S.courses.map((c) => h('option', { value: c.id, selected: c.id === courseId }, c.name)));
+  $('#secModal').classList.remove('hidden');
+  showSecTab(tab);
+}
+function showSecTab(tab) {
+  secTab = tab;
+  for (const b of $$('#secTabs button')) b.classList.toggle('active', b.dataset.t === tab);
+  $('#secLog').classList.toggle('hidden', tab !== 'log');
+  $('#secTrash').classList.toggle('hidden', tab !== 'trash');
+  $('#secBackup').classList.toggle('hidden', tab !== 'backup');
+  if (tab === 'log') loadLogs();
+  if (tab === 'trash') loadTrash();
+  if (tab === 'backup') loadBackups();
+}
+$('#secBtn').addEventListener('click', () => openSec());
+$('#secTabs').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) showSecTab(b.dataset.t); });
+const logQuery = () => new URLSearchParams({ courseId: $('#lgCourse').value, type: $('#lgType').value, q: $('#lgQ').value.trim() });
+async function loadLogs() {
+  const q = logQuery();
+  $('#lgCsv').href = `/api/master/logs.csv?${q}&t=${encodeURIComponent(token)}`;
+  try {
+    const r = await api(`/api/master/logs?${q}&limit=500`, { headers: H() });
+    $('#lgInfo').textContent = r.total ? `${r.total}건${r.total > r.logs.length ? ` 중 최근 ${r.logs.length}건 표시 (전체는 CSV 로)` : ''} · 최근 것이 위` : '';
+    $('#lgList').replaceChildren(...(r.logs.length ? r.logs.map(logRow)
+      : [h('p', { class: 'muted small' }, '기록이 없습니다. (활동 기록은 이 기능을 넣은 뒤부터 쌓입니다)')]));
+  } catch (e) { toast(e.message, 'error'); }
+}
+function logRow(e) {
+  const who = e.studentName ? `${e.seat ? `${e.seat}번 ` : ''}${e.studentName}` : '';
+  return h('div', { class: `log-row${WARN_LOG.has(e.type) ? ' warn' : ''}` },
+    h('span', { class: 'log-time' }, fmtFull(e.at)),
+    h('span', { class: 'log-type' }, `${LOG_ICON[e.type] || '•'} ${e.label}`),
+    h('span', { class: 'log-who' }, [who, e.courseName && !$('#lgCourse').value ? `(${e.courseName})` : ''].filter(Boolean).join(' ')),
+    h('span', { class: 'log-detail' }, e.detail || ''),
+    e.ip ? h('span', { class: 'log-ip muted small', title: e.ua || '' }, e.ip) : '');
+}
+for (const id of ['#lgCourse', '#lgType']) $(id).addEventListener('change', loadLogs);
+$('#lgQ').addEventListener('input', () => { clearTimeout(lgTimer); lgTimer = setTimeout(loadLogs, 300); });
+
+async function loadTrash() {
+  $('#trZip').href = `/api/master/trash/zip?t=${encodeURIComponent(token)}`;
+  try {
+    const r = await api('/api/master/trash', { headers: H() });
+    $('#trashCount').textContent = r.items.length || '';
+    $('#trashCount').classList.toggle('hidden', !r.items.length);
+    $('#trList').replaceChildren(...(r.items.length ? r.items.map(trashRow) : [h('p', { class: 'muted small' }, '휴지통이 비어 있습니다.')]));
+  } catch (e) { toast(e.message, 'error'); }
+}
+function trashRow(t) {
+  const left = Math.max(0, Math.ceil((t.expiresAt - Date.now()) / 86400000));
+  const dl = `/trash/${t.id}?t=${encodeURIComponent(token)}`;
+  return h('div', { class: 'log-row trash-row' },
+    h('span', { class: 'log-type' }, t.kind === 'link' ? '🔗' : iconOf(t.ext)),
+    h('span', { class: 'trash-main' },
+      h('b', {}, t.name),
+      h('span', { class: 'muted small' }, ` · ${t.courseName} · ${t.seat}번 ${t.studentName} · ${t.assignmentTitle || '기타'}${t.size ? ` · ${formatBytes(t.size)}` : ''}`),
+      h('div', { class: 'muted small' }, `${fmtFull(t.deletedAt)} ${t.reason} · ${left}일 뒤 자동 삭제${t.canRestore ? '' : ' · 학생이 지워져 되살리기 불가'}`)),
+    t.hasFile || t.kind === 'link' ? h('a', { class: 'btn sm', href: dl, target: t.kind === 'link' ? '_blank' : null, rel: 'noopener' }, t.kind === 'link' ? '열기' : '⬇️ 내려받기') : h('span', { class: 'muted small' }, '원본 없음'),
+    t.canRestore ? h('button', { class: 'btn sm primary', onclick: () => restoreTrash(t) }, '♻️ 되살리기') : '',
+    h('button', { class: 'btn sm ghost', onclick: () => purgeTrash(t) }, '영구 삭제'));
+}
+async function restoreTrash(t) {
+  try {
+    await api(`/api/master/trash/${t.id}/restore`, { method: 'POST', headers: H() });
+    toast(`'${t.name}'을(를) ${t.studentName} 학생 제출물로 되살렸습니다.`, 'ok');
+    loadTrash();
+  } catch (e) { toast(e.message, 'error', 5000); }
+}
+async function purgeTrash(t) {
+  if (!(await confirmDialog(`'${t.name}'을(를) 완전히 지울까요?\n되돌릴 수 없습니다.`, { ok: '영구 삭제', danger: true }))) return;
+  try { await api(`/api/master/trash/${t.id}`, { method: 'DELETE', headers: H() }); loadTrash(); } catch (e) { toast(e.message, 'error'); }
+}
+
+async function loadBackups() {
+  $('#bkAll').href = `/api/master/backup?t=${encodeURIComponent(token)}`;
+  try {
+    const r = await api('/api/master/backups', { headers: H() });
+    $('#bkList').replaceChildren(...(r.snapshots.length ? r.snapshots.map((b) => h('div', { class: 'log-row' },
+      h('span', { class: 'log-time' }, b.day),
+      h('span', { class: 'log-detail' }, b.file),
+      h('a', { class: 'btn sm', href: `/api/master/backups/${b.file}?t=${encodeURIComponent(token)}` }, '⬇️ 받기')))
+      : [h('p', { class: 'muted small' }, '아직 사본이 없습니다.')]));
+  } catch (e) { toast(e.message, 'error'); }
+}

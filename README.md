@@ -128,6 +128,9 @@ Railway 는 저장소의 `railway.json` 에 따라 `exec node server.js` 로 실
 
 - `data/state.json`: 과목·학생·파일·자료 목록 / `data/uploads/`: 학생 제출 파일 / `data/materials/`: 교사가 보낸 자료
 - 수업이 끝나면 **전체 ZIP**으로 백업한 뒤 설정 → **과목 초기화**로 서버의 파일을 지우세요.
+- **🗑️ 휴지통**: 지운 제출물(학생이 직접 지운 것, 제출물 비우기, 학생·과목 삭제)은 바로 지우지 않고 `data/trash/` 에 **7일** 보관한 뒤 자동으로 완전히 지웁니다. 🛡️ 기록·휴지통 → 휴지통에서 되살리기(학생이 남아 있을 때)·내려받기·휴지통 ZIP 을 할 수 있습니다. 지워진 과제에 냈던 파일은 '기타'로 남고, ZIP 에서는 `기타/삭제된 과제_과제명/` 폴더에 들어갑니다.
+- **📜 활동 기록**: 제출(파일·링크)·삭제·입장·입장 승인·이름 변경·교사 로그인(실패 포함)·참관 링크 접속·백업 받기를 `data/activity.jsonl` 에 남깁니다(30MB 를 넘으면 오래된 절반을 지움). 🛡️ 기록·휴지통 → 활동 기록에서 이름·과제·파일명으로 찾고 CSV 로 받을 수 있습니다. 이 기능을 넣기 전의 일은 기록에 없습니다.
+- **💾 백업**: 서버가 날마다 `state.json` 사본을 `data/backups/` 에 14일치 남기고(파일 자체는 아님), 🛡️ 기록·휴지통 → 백업 → **전체 백업 받기**로 모든 파일·기록을 ZIP 하나로 받을 수 있습니다. 학기 중간·끝에 받아 컴퓨터나 클라우드 드라이브에 보관하세요. Railway 볼륨의 자동 백업은 Pro 요금제에서만 켤 수 있습니다([Railway Backups](https://docs.railway.com/reference/backups)).
 - 교사 로그인은 서버 메모리에 보관되므로 서버를 재시작하면 다시 로그인해야 합니다. (학생 입장 정보는 유지)
 
 ## 알아둘 점
@@ -145,6 +148,10 @@ Railway 는 저장소의 `railway.json` 에 따라 `exec node server.js` 로 실
 - **🔍 AI 분석**은 Railway Variables 에 `ANTHROPIC_API_KEY`([Anthropic Console](https://platform.claude.com)에서 발급, 사용량 과금)가 있어야 피드백까지 만들고, 없으면 자동 점검·화면 캡처만 합니다. 기본 모델은 Claude Opus 5.5(입력 100만 토큰당 $4, 출력 $20 — [가격표](https://platform.claude.com/docs/en/about-claude/pricing.md))이며 `ANALYSIS_MODEL` 로 바꿀 수 있습니다. 링크마다 사용 비용을 화면에 표시합니다. 화면 캡처는 서버의 Chromium 으로 하며(Railway 는 `RAILPACK_DEPLOY_APT_PACKAGES` 에 `chromium` 추가, 또는 `CHROMIUM_PATH`), 학생 페이지가 요청하는 내부망(사설 IP) 주소는 막습니다. 게임을 직접 플레이하거나 챗봇과 대화하지는 않고, 로그인 뒤 화면은 볼 수 없습니다. 학생 페이지 내용·화면이 Anthropic API 로 전송되며, AI 결과는 교사가 확인할 초안입니다.
 - **📊 PPT** 의 링크 미리보기 그림은 서버가 학생이 낸 주소를 직접 열어 사이트가 제공하는 대표 그림(og:image)을 가져온 것입니다. 실제 화면 캡처가 아니며, 미리보기를 주지 않거나 로그인이 필요한 사이트는 QR 로 대신합니다. 내부망(사설 IP) 주소는 열지 않습니다.
 - **HTML 파일(.html/.htm)** 은 제출·자료 보내기 모두 가능하며, 열 때는 토큰이 없는 10분짜리 서명 주소로 바꿔 **격리(sandbox) 화면**에서만 실행합니다. 학생이 만든 스크립트가 이 사이트의 로그인 정보(저장소·쿠키)에 접근할 수 없고, 대신 HTML 안에서 localStorage·로그인 기능은 동작하지 않을 수 있습니다. 모든 파일은 업로드한 브라우저가 알려 준 형식이 아니라 **확장자로 정한 형식**으로 내려 주며(`nosniff`), 사이트 주소가 외부로 새지 않게 `Referrer-Policy: no-referrer` 를 씁니다.
+- **검색엔진·AI 수집기 차단**: 모든 페이지에 `robots.txt`(`Disallow: /`)·`X-Robots-Tag: noindex, nofollow…`·`<meta name="robots">` 를 붙이고, 이름을 밝히는 검색엔진·AI 수집기(Googlebot, Bingbot, GPTBot, ClaudeBot, PerplexityBot, 네이버 Yeti, 링크 미리보기 봇 등)는 403 으로 막습니다([Google: robots.txt](https://developers.google.com/search/docs/crawling-indexing/robots/intro), [noindex](https://developers.google.com/search/docs/crawling-indexing/block-indexing), [OpenAI 크롤러](https://platform.openai.com/docs/bots)). 이름을 숨기는 수집기까지 막을 수는 없으므로, 실제 보호는 아래의 로그인·PIN·입장 승인입니다. 학생 이름·제출물·접속 현황은 원래부터 교사 로그인·학생 토큰·참관 링크 없이는 볼 수 없습니다.
+- **입장 방식**(설정 → 현재 과목): ① **선생님 승인**(새 과목 기본값) — 이름·PIN 을 넣으면 대시보드 위 🙋 승인 대기에 뜨고 승인해야 입장, ② **명단 입장** — 적어 둔 이름만 입장(띄어쓰기 무시), ③ **코드만 알면 누구나**(예전 방식, 기존 과목의 기본값). 한 번 입장한 학생은 같은 이름·PIN 으로 바로 다시 들어옵니다. 명단 입장 과목에서는 학생이 이름을 명단에 없는 이름으로 바꿀 수 없습니다. 틀린 입장 코드는 접속지마다 10분에 30번까지만 받습니다.
+- **참관 링크**에는 숫자 4자리 **참관 PIN** 이 함께 만들어집니다. 링크와 PIN 은 따로(예: 링크는 메신저, PIN 은 전화) 알려 주세요. PIN 을 10번 틀리면 그 링크는 자동으로 취소됩니다. 이 기능 전에 만든 PIN 없는 링크는 설정에 ⚠️ 로 표시되니 취소하고 새로 만드세요.
+- **교사 로그인 관리**: 설정 → **모든 기기에서 로그아웃**으로 다른 컴퓨터·휴대폰의 교사 로그인을 모두 끊을 수 있고, 비밀번호를 바꾸면 지금 기기를 뺀 나머지는 자동으로 끊깁니다.
 - 파일 보기 링크에는 접근 토큰이 포함됩니다. 교실 내 사용을 전제로 한 간단한 인증이므로 민감한 자료에는 사용하지 마세요.
 
 ## 개발

@@ -368,3 +368,36 @@ body.guest .editable small { display: none; }
 .mg-msg.teacher .mg-chip { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.35); color: #fff; }
 .an-sent { color: var(--ok); font-weight: 700; }
 @media (max-width: 720px) { .mg-body { grid-template-columns: 1fr; grid-template-rows: 150px minmax(0, 1fr); } .mg-side { border-right: 0; border-bottom: 1px solid var(--line); } }
+
+/* 입장 승인 대기 */
+.join-req-bar { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; padding: 10px 20px; background: var(--warn-weak); border-bottom: 1px solid var(--line); }
+.join-req-bar > strong { color: var(--warn); }
+.jr-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); }
+textarea.input { resize: vertical; font: inherit; line-height: 1.5; }
+.join-mode-help { margin-top: -8px; }
+.guest-pin { font: 800 15px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 2px; }
+
+/* 기록 · 휴지통 · 백업 */
+.modal.sec { width: min(980px, 100%); }
+.sec-tabs { margin-bottom: 14px; }
+.sec-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.sec-tools .input { width: auto; flex: 1 1 160px; }
+.sec-tools #lgQ { flex: 3 1 240px; }
+.log-list { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; max-height: 60vh; overflow-y: auto; }
+.log-list > p { padding: 12px; margin: 0; }
+.log-row { display: grid; grid-template-columns: 150px 150px minmax(90px, 160px) 1fr auto; gap: 10px; align-items: center; padding: 8px 12px; font-size: 13px; border-top: 1px solid var(--line); }
+.log-row:first-child { border-top: 0; }
+.log-row.warn { background: color-mix(in srgb, var(--warn-weak) 60%, transparent); }
+.log-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.log-type { font-weight: 700; }
+.log-who { font-weight: 600; }
+.log-detail { word-break: break-all; }
+.trash-row { grid-template-columns: 32px 1fr auto auto auto; }
+.trash-main { min-width: 0; word-break: break-all; }
+@media (max-width: 720px) {
+  .log-row { grid-template-columns: 1fr auto; }
+  .log-row .log-time { grid-column: 1 / -1; }
+  .log-row .log-detail { grid-column: 1 / -1; }
+  .trash-row { grid-template-columns: 28px 1fr; }
+  .trash-row .btn, .trash-row > span.muted { grid-column: 2; justify-self: start; }
+}

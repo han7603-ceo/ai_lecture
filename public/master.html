@@ -2,6 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
+  <meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>교사 대시보드</title>
   <link rel="stylesheet" href="/css/style.css">
@@ -45,6 +46,7 @@
         <button class="btn master-only" id="zipAllBtn">🗜️ 전체 ZIP</button>
         <button class="btn master-only" id="analyzeBtn" title="학생이 낸 링크를 열어 자동 점검·화면 캡처·AI 피드백">🔍 AI 분석</button>
         <button class="btn master-only" id="pptBtn" title="학생마다 1장: 링크·QR·미리보기 그림·이미지 제출물 (과제를 고르면 그 과제만)">📊 PPT</button>
+        <button class="btn master-only" id="secBtn" title="활동 기록(누가 언제 무엇을 냈는지·지웠는지·접속했는지) · 휴지통 · 백업">🛡️ 기록·휴지통</button>
         <button class="btn master-only" id="settingsBtn">⚙️ 설정</button>
         <button class="btn ghost" id="logoutBtn" title="로그아웃">⎋</button>
       </div>
@@ -89,6 +91,8 @@
         <label class="switch-row inline"><input type="checkbox" id="hideEmpty"> 빈 자리 숨기기</label>
       </div>
     </section>
+
+    <div class="join-req-bar hidden master-only" id="joinReqBar"></div>
 
     <main class="seat-area" id="seatArea">
       <div class="seat-grid" id="seatGrid"></div>
@@ -290,6 +294,17 @@
         </label>
         <label class="switch-row"><input type="checkbox" id="sOpen"> 입장·제출 허용 (끄면 제출 마감)</label>
         <label class="switch-row"><input type="checkbox" id="sShared"> 공용 PC 모드 <span class="muted small">— PC실 수업용. 학생이 브라우저를 닫으면 입장 정보가 지워져 다음 사람이 이어서 들어갈 수 없음</span></label>
+        <label class="field"><span>🔐 입장 방식 <span class="muted small">— 입장 코드가 밖으로 퍼져도 모르는 사람이 못 들어오게</span></span>
+          <select class="input" id="sJoinMode">
+            <option value="approve">선생님이 승인해야 입장 (권장)</option>
+            <option value="roster">명단에 있는 이름만 입장</option>
+            <option value="open">입장 코드만 알면 누구나 입장</option>
+          </select>
+        </label>
+        <p class="muted small join-mode-help" id="sJoinHelp"></p>
+        <label class="field hidden" id="sRosterField"><span>학생 명단 <span class="muted small">— 한 줄에 한 명 (쉼표로 구분해도 됨). 띄어쓰기는 무시하고 비교</span></span>
+          <textarea class="input" id="sRoster" rows="6" placeholder="홍길동&#10;김철수&#10;이영희"></textarea>
+        </label>
         <div class="row-actions">
           <button class="btn primary" id="sSave">과목 설정 저장</button>
           <button class="btn" id="sRegen">입장 코드 새로 만들기</button>
@@ -327,8 +342,56 @@
 
         <hr>
         <h3>보안</h3>
-        <div class="row-actions"><button class="btn" id="sPw">교사 비밀번호 변경</button></div>
+        <div class="row-actions">
+          <button class="btn" id="sPw">교사 비밀번호 변경</button>
+          <button class="btn" id="sLogoutAll" title="다른 컴퓨터·휴대폰에 남아 있는 교사 로그인을 모두 끊습니다">모든 기기에서 로그아웃</button>
+        </div>
+        <p class="muted small">비밀번호를 바꾸면 지금 이 기기를 뺀 다른 기기의 교사 로그인은 자동으로 끊깁니다. 로그인 기록은 🛡️ 기록·휴지통에서 볼 수 있습니다.</p>
         <p class="muted small" id="sInfo"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- 기록·휴지통·백업 -->
+  <div class="modal-bg hidden" id="secModal">
+    <div class="modal sec">
+      <div class="modal-head"><strong>🛡️ 기록 · 휴지통 · 백업</strong><div class="spacer"></div><button class="icon-btn" data-close aria-label="닫기">✕</button></div>
+      <div class="modal-body">
+        <div class="seg sec-tabs" id="secTabs">
+          <button data-t="log" class="active">📜 활동 기록</button>
+          <button data-t="trash">🗑️ 휴지통 <span class="badge hidden" id="trashCount"></span></button>
+          <button data-t="backup">💾 백업</button>
+        </div>
+
+        <section id="secLog">
+          <div class="sec-tools">
+            <select class="input" id="lgCourse"></select>
+            <select class="input" id="lgType">
+              <option value="">모든 종류</option>
+              <option value="submit">제출 (파일·링크)</option>
+              <option value="delete">삭제</option>
+              <option value="access">입장·로그인·참관</option>
+            </select>
+            <input class="input" id="lgQ" type="search" placeholder="🔍 이름 · 과제 · 파일명 (예: 이가윤 중간과제)">
+            <a class="btn" id="lgCsv">⬇️ CSV</a>
+          </div>
+          <p class="muted small" id="lgInfo"></p>
+          <div class="log-list" id="lgList"></div>
+        </section>
+
+        <section id="secTrash" class="hidden">
+          <p class="muted small">지운 제출물(학생이 직접 지운 것, 제출물 비우기, 학생·과목 삭제 포함)은 <b>7일 동안</b> 여기에 보관되고 그 뒤 자동으로 완전히 지워집니다. 학생이 남아 있으면 <b>되살리기</b>로 원래 자리에 돌아가고, 학생이 지워졌어도 <b>내려받기</b>는 됩니다.</p>
+          <div class="row-actions"><a class="btn" id="trZip">🗜️ 휴지통 전체 ZIP</a></div>
+          <div class="log-list" id="trList"></div>
+        </section>
+
+        <section id="secBackup" class="hidden">
+          <p class="muted small">서버 저장소가 고장 나거나 실수로 지웠을 때를 대비해, 학기 중간·끝에 한 번씩 <b>전체 백업</b>을 받아 컴퓨터나 클라우드 드라이브에 보관하세요. 기록·학생·과제 정보와 모든 제출물·자료·메시지 파일, 휴지통, 활동 기록이 함께 들어갑니다. (파일이 많으면 오래 걸립니다)</p>
+          <div class="row-actions"><a class="btn primary" id="bkAll">💾 전체 백업 받기 (ZIP)</a></div>
+          <h3>날짜별 기록 사본</h3>
+          <p class="muted small">서버가 날마다 한 번 학생·과제·제출 목록(state.json)의 사본을 14일치 남겨 둡니다. 파일 자체는 들어 있지 않습니다.</p>
+          <div class="log-list" id="bkList"></div>
+        </section>
       </div>
     </div>
   </div>

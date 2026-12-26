@@ -86,7 +86,7 @@ after(() => { proc.kill(); site.close(); fakeApi.close(); fs.rmSync(dataDir, { r
 
 test('과제 링크 분석: 자동 점검·화면 캡처·AI 피드백·교사 수정·엑셀·삭제', { timeout: 120000 }, async () => {
   const { data: { token } } = await call('POST', '/api/master/login', { body: { password: 'test-pw' } });
-  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { name: '웹실습', maxStudents: 3 } });
+  const { data: { course } } = await call('POST', '/api/master/courses', { token, body: { joinMode: 'open', name: '웹실습', maxStudents: 3 } });
   const a = (await call('POST', `/api/master/courses/${course.id}/assignments`, { token, body: { title: '게임 배포', criteria: 'Netlify 로 배포\nAPI 키 숨기기' } })).data.assignment;
   assert.equal(a.criteria, 'Netlify 로 배포\nAPI 키 숨기기');
   const st = (await call('POST', '/api/join', { body: { code: course.code, name: '분석학생', pin: '1234' } })).data.token;
